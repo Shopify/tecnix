@@ -350,6 +350,7 @@ sources = files(
   'local-gc.cc',
   'local-overlay-store.cc',
   'local-store-active-builds.cc',
+  'local-store-git-source.cc',
   'local-store.cc',
   'log-store.cc',
   'machines.cc',

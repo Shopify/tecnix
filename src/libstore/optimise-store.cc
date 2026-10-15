@@ -317,7 +317,7 @@ void LocalStore::optimiseStore(OptimiseStats & stats)
                 return; /* path was GC'ed, probably */
             // Git-only sources are trusted helper output, potentially lazy
             // mounts. Never traverse/hash/rewrite them for deduplication.
-            if (!queryPathInfo(i)->narHash) {
+            if (hasGitSourceMarker(i) || !queryPathInfo(i)->narHash) {
                 act.progress(++done, paths.size());
                 return;
             }

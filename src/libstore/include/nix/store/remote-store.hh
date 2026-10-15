@@ -115,6 +115,9 @@ struct RemoteStore : public virtual Store,
         RepairFlag repair,
         std::shared_ptr<const Provenance> provenance) override;
 
+    StorePath
+    addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
+
     void addToStore(const ValidPathInfo & info, Source & nar, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
     void

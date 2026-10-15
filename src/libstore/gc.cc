@@ -713,6 +713,7 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 continue;
             if (shouldDelete) {
                 try {
+                    prepareGitSourceDeletion(path);
                     invalidatePathChecked(path);
                     deleteFromStore(path.to_string(), true);
                     referrersCache.erase(path);
@@ -745,6 +746,15 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
             AutoCloseDir dir(opendir(config->realStoreDir.get().string().c_str()));
             if (!dir)
                 throw SysError("opening directory %1%", PathFmt(config->realStoreDir.get()));
+
+            // Retry helper cleanup even after a crash left only a lifecycle
+            // marker and no destination. Scan our metadata, not source contents.
+            if (pathExists(gitSourceStateDir))
+                for (auto & entry : std::filesystem::directory_iterator(gitSourceStateDir)) {
+                    checkInterrupt();
+                    auto path = parseStorePath(storeDir + "/" + entry.path().filename().string());
+                    deleteReferrersClosure(path);
+                }
 
             /* Read the store and delete all paths that are invalid or
                unreachable. We don't use readDirectory() here so that

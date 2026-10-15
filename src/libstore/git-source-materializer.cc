@@ -15,7 +15,7 @@ bool GitSourceMaterializerSettings::isDaemonOnlySetting(std::string_view name) c
 {
     if (name.starts_with("extra-"))
         name.remove_prefix(6);
-    for (auto * setting : {&program, &gitDir})
+    for (auto * setting : {&program, &cleanupProgram, &gitDir})
         if (name == setting->name || setting->aliases.contains(std::string(name)))
             return true;
     return false;
@@ -34,13 +34,13 @@ static std::filesystem::path absolutePath(std::string_view path, std::string_vie
 
 GitSourceMaterializer::GitSourceMaterializer(const GitSourceMaterializerSettings & settings)
     : program(absolutePath(settings.program.get(), "git-source-materializer"))
+    , cleanupProgram(absolutePath(settings.cleanupProgram.get(), "git-source-cleanup"))
     , gitDir(absolutePath(settings.gitDir.get(), "git-source-materializer-git-dir"))
 {
-    if (program == program.root_path() || gitDir == gitDir.root_path())
-        throw Error("Git source materializer executable and Git directory must not be the filesystem root");
+    if (program == program.root_path() || cleanupProgram == cleanupProgram.root_path() || gitDir == gitDir.root_path())
+        throw Error("Git source executables and Git directory must not be the filesystem root");
 }
 
-#ifndef _WIN32
 namespace {
 
 static std::filesystem::file_type destinationType(const std::filesystem::path & path)
@@ -75,33 +75,50 @@ struct DiagnosticTail : Sink
 };
 
 } // namespace
-#endif
 
-void GitSourceMaterializer::materialize(const GitObjectSource & source, const std::filesystem::path & destination) const
+void GitSourceMaterializer::validateSource(const GitObjectSource & source) const
+{
+    // Compare spellings only: never walk a client-selected repository, nor use
+    // it as the helper's GIT_DIR. Repository aliases require future negotiation.
+    if (absolutePath(source.gitDir.string(), "client Git directory") != gitDir)
+        throw Error("Git source repository does not match the daemon-configured Git directory");
+    if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)
+        throw Error("Git source materialization requires a SHA-1 or SHA-256 object ID");
+}
+
+static void validateDestination(const std::filesystem::path & destination)
+{
+    auto normalized = absolutePath(destination.string(), "Git source destination");
+    if (normalized == normalized.root_path() || normalized != destination)
+        throw Error("Git source destination must be a normalized non-root path");
+}
+
+bool GitSourceMaterializer::destinationExists(const std::filesystem::path & destination)
+{
+    validateDestination(destination);
+    return destinationType(destination) != std::filesystem::file_type::not_found;
+}
+
+void GitSourceMaterializer::checkReady(const std::filesystem::path & destination)
+{
+    validateDestination(destination);
+    auto type = destinationType(destination);
+    if (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::directory)
+        throw Error("Git source materializer did not create a regular file or directory at '%s'", destination.string());
+}
+
+static void
+runGitSourceHelper(const std::filesystem::path & program, const std::filesystem::path & gitDir, const Strings & args)
 {
 #ifdef _WIN32
     throw Unsupported("Git source materialization is not supported on Windows");
 #else
-    // Compare spellings only: never walk a client-selected repository, nor use
-    // it as the helper's GIT_DIR. Repository aliases require future negotiation.
-    if (absolutePath(source.gitDir.native(), "client Git directory") != gitDir)
-        throw Error("Git source repository does not match the daemon-configured Git directory");
-    if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)
-        throw Error("Git source materialization requires a SHA-1 or SHA-256 object ID");
-
-    auto normalized = absolutePath(destination.native(), "Git source destination");
-    if (normalized == normalized.root_path() || normalized != destination)
-        throw Error("Git source destination must be a normalized non-root path");
-    // symlink_status, not exists(): dangling symlinks are occupied too.
-    if (destinationType(destination) != std::filesystem::file_type::not_found)
-        throw Error("Git source destination '%s' already exists", destination.string());
-
     DiagnosticTail diagnostics;
     try {
         runProgram2({
             .program = program,
             .lookupPath = false,
-            .args = {source.oid.to_string(HashFormat::Base16, false), destination.native()},
+            .args = args,
             .chdir = "/",
             .environment = OsStringMap{{"GIT_DIR", gitDir.native()}},
             .input = std::string{},
@@ -111,20 +128,32 @@ void GitSourceMaterializer::materialize(const GitObjectSource & source, const st
     } catch (ExecError & e) {
         throw ExecError(
             e.status,
-            "Git source materializer '%s' %s for object '%s'%s\n%s",
+            "Git source helper '%s' %s%s\n%s",
             program.string(),
             statusToString(e.status),
-            source.oid.to_string(HashFormat::Base16, false),
             diagnostics.truncated ? " (last 64 KiB of output)" : "",
             diagnostics.text);
     }
 
-    // Check only readiness of the root, not the object bytes or entry modes.
-    // Trees retain their own modes; a root blob must be a regular file.
-    auto type = destinationType(destination);
-    if (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::directory)
-        throw Error("Git source materializer did not create a regular file or directory at '%s'", destination.string());
 #endif
+}
+
+void GitSourceMaterializer::materialize(const GitObjectSource & source, const std::filesystem::path & destination) const
+{
+    validateSource(source);
+    if (destinationExists(destination))
+        throw Error("Git source destination '%s' already exists", destination.string());
+    runGitSourceHelper(program, gitDir, {source.oid.to_string(HashFormat::Base16, false), destination.string()});
+    checkReady(destination);
+}
+
+void GitSourceMaterializer::cleanup(const std::filesystem::path & destination) const
+{
+    validateDestination(destination);
+    // Invoke even if the root is absent: the helper may still own resources.
+    runGitSourceHelper(cleanupProgram, gitDir, {destination.string()});
+    if (destinationExists(destination))
+        throw Error("Git source cleanup did not remove '%s'", destination.string());
 }
 
 } // namespace nix

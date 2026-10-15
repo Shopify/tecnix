@@ -1,0 +1,99 @@
+# shellcheck shell=bash
+
+source common.sh
+requireGit
+# The extension does not exist in upstream/older compatibility-test daemons.
+[[ -z ${NIX_DAEMON_PACKAGE:-} ]] || skipTest "requires the patched Tecnix daemon"
+
+repo="$TEST_ROOT/git-source-repo"
+git init "$repo"
+repo=$(readlink -f "$repo")
+mkdir -p "$repo/source" "$repo/.meta" "$repo/.git/info"
+printf '%s\n' '{"//source":{"id":"W-100001"}}' > "$repo/.meta/manifest.json"
+printf '%s\n' W-100001 > "$repo/.git/info/sparse-checkout-roots"
+printf '%s\n' hello > "$repo/source/blob"
+chmod +x "$repo/source/blob"
+ln -s blob "$repo/source/link"
+git -C "$repo" add .
+git -C "$repo" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -m fixture
+revision=$(git -C "$repo" rev-parse HEAD)
+blobOid=$(git -C "$repo" rev-parse HEAD:source/blob)
+treeOid=$(git -C "$repo" rev-parse HEAD:source)
+
+# Both helpers have absolute interpreters/tools: the daemon supplies no PATH.
+# These fixtures do not mount anything. A real cleanup helper must unmount
+# and release its resources before deleting the destination.
+materializer="$TEST_ROOT/git-source-materialize"
+cleanup="$TEST_ROOT/git-source-cleanup"
+{
+    printf '#!%s\n' "$(type -P bash)"
+    printf 'git=%q\ntar=%q\nmkdir=%q\n' "$(type -P git)" "$(type -P tar)" "$(type -P mkdir)"
+    cat <<'HELPER'
+set -eu -o pipefail
+[[ $# == 2 ]]
+printf '%s\n' "$1" >> "$GIT_DIR/materializations"
+case $("$git" cat-file -t "$1") in
+    blob) "$git" cat-file blob "$1" > "$2" ;;
+    tree)
+        "$mkdir" "$2"
+        "$git" archive --format=tar "$1" | "$tar" -xf - -C "$2"
+        ;;
+    *) exit 1 ;;
+esac
+HELPER
+} > "$materializer"
+{
+    printf '#!%s\n' "$(type -P bash)"
+    printf 'rm=%q\n' "$(type -P rm)"
+    cat <<'HELPER'
+set -eu -o pipefail
+[[ $# == 1 ]]
+printf '%s\n' "$1" >> "$GIT_DIR/cleanups"
+"$rm" -rf -- "$1"
+HELPER
+} > "$cleanup"
+chmod +x "$materializer" "$cleanup"
+printf '\ngit-source-materializer = %s\ngit-source-cleanup = %s\ngit-source-materializer-git-dir = %s\n' \
+    "$materializer" "$cleanup" "$repo/.git" >> "$NIX_CONF_DIR/nix.conf"
+killDaemon
+startDaemon
+
+import_path() {
+    local relative="$1"
+    shift
+    nix-instantiate --eval --strict --json --read-write-mode \
+        --option git-source-imports true \
+        --option tectonix-git-dir "$repo/.git" \
+        --option tectonix-git-sha "$revision" \
+        --option tectonix-checkout-path "$repo" \
+        "$@" --expr "toString (builtins.path { path = builtins.toPath \"$repo/$relative\"; name = \"git-source-poc\"; })" | jq -r .
+}
+
+# Trusted clients also cannot override either executable.
+blob=$(import_path source/blob --option git-source-materializer /must-not-run --option git-source-cleanup /must-not-run)
+[[ $(cat "$blob") == hello ]]
+[[ ! -x "$blob" ]] # Raw standalone blob identity has no executable bit.
+[[ $(cat "$repo/.git/materializations") == "$blobOid" ]]
+[[ $(import_path source/blob) == "$blob" ]]
+[[ $(wc -l < "$repo/.git/materializations") -eq 1 ]]
+[[ $(sqlite3 "$NIX_STATE_DIR/db/db.sqlite" "select hash from ValidPaths where path = '$blob'") == "git:sha1:$blobOid" ]]
+[[ $(sqlite3 "$NIX_STATE_DIR/db/db.sqlite" "select narSize is null from ValidPaths where path = '$blob'") == 1 ]]
+[[ -z $(nix-store -q --references "$blob") ]]
+expect 1 nix-store -q --hash "$blob"
+
+# Trees preserve their Git entry modes; querying a tagged record uses the
+# negotiated protocol, including after daemon restart.
+tree=$(import_path source)
+[[ -x "$tree/blob" && -L "$tree/link" ]]
+[[ $(tail -n 1 "$repo/.git/materializations") == "$treeOid" ]]
+killDaemon
+startDaemon
+[[ $(import_path source/blob) == "$blob" ]]
+[[ $(wc -l < "$repo/.git/materializations") -eq 2 ]]
+
+nix-store --delete "$blob" "$tree"
+[[ ! -e "$blob" && ! -e "$tree" ]]
+grep -Fx "$blob" "$repo/.git/cleanups"
+grep -Fx "$tree" "$repo/.git/cleanups"
+[[ ! -e "$NIX_STATE_DIR/git-source-materializations/$(basename "$blob")" ]]
+[[ ! -e "$NIX_STATE_DIR/git-source-materializations/$(basename "$tree")" ]]

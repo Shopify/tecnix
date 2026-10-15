@@ -65,6 +65,7 @@ sources = files(
   'dummy-store.cc',
   'gcs-url.cc',
   'git-source-materializer.cc',
+  'git-source-import.cc',
   'git-source-path-info.cc',
   'git-source-store-metadata.cc',
   'http-binary-cache-store.cc',

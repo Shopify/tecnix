@@ -87,6 +87,10 @@ void RemoteStore::initConnection(Connection & conn, const std::map<std::string, 
             auto version = WorkerProto::latest;
             if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
                 version.features.erase(std::string(WorkerProto::featureProvenance));
+            if (!experimentalFeatureSettings.isEnabled(Xp::GitHashing)) {
+                version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
+                version.features.erase(std::string(WorkerProto::featureGitSourceImport));
+            }
             conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, version);
             if (conn.protoVersion.number < WorkerProto::minimum.number)
                 throw Error("the Nix daemon version is too old");
@@ -272,8 +276,12 @@ void RemoteStore::queryPathInfoUncached(
         });
         if (!info)
             callback(nullptr);
-        else
-            callback(std::make_shared<ValidPathInfo>(StorePath{path}, *info));
+        else {
+            auto keyed = std::make_shared<ValidPathInfo>(StorePath{path}, *info);
+            if (!keyed->narHash)
+                keyed->validateGitSource(*this);
+            callback(keyed);
+        }
     } catch (...) {
         callback.rethrow();
     }
@@ -537,6 +545,31 @@ StorePath RemoteStore::addToStoreFromDump(
     auto storePath = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair, provenance)->path;
     invalidatePathInfoCacheFor(storePath);
     return storePath;
+}
+
+StorePath RemoteStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
+{
+    experimentalFeatureSettings.require(Xp::GitHashing);
+    auto expected = ValidPathInfo::makeGitSource(*this, name, source.oid);
+    // Repair may invalidate the old row even if rematerialization then fails.
+    invalidatePathInfoCacheFor(expected.path);
+    auto conn(getConnection());
+    WorkerProto::requireGitSourceImport(conn->protoVersion);
+    // Serialize/validate before emitting the opcode, so local errors cannot
+    // leave a half-written request on a reusable connection.
+    StringSink request;
+    WorkerProto::write(
+        *this,
+        {.to = request, .version = conn->protoVersion},
+        WorkerProto::GitSourceRequest{.name = std::string(name), .source = source, .repair = bool(repair)});
+    conn->to << WorkerProto::Op::AddGitSource;
+    conn->to(request.s);
+    conn.processStderr();
+    auto info = WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn);
+    if (info.narHash || info.path != expected.path || info.ca != expected.ca || !info.references.empty())
+        throw Error("daemon returned a different Git source identity");
+    invalidatePathInfoCacheFor(expected.path);
+    return info.path;
 }
 
 void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)

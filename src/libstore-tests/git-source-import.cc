@@ -1,0 +1,285 @@
+#include <gtest/gtest.h>
+#include <future>
+
+#include "nix/store/local-store.hh"
+#include "nix/store/gc-store.hh"
+#include "nix/util/current-process.hh"
+#include "nix/util/file-system.hh"
+#include "nix/util/processes.hh"
+
+namespace nix {
+
+#ifndef _WIN32
+/* Integration tests: require a fully rebuilt libstore, never the cached ABI.
+   All data and helper executables are confined to this temporary root. */
+class GitSourceImportTest : public ::testing::Test
+{
+protected:
+    std::filesystem::path root = createTempDir();
+    AutoDelete cleanup{root};
+    std::set<ExperimentalFeature> oldFeatures;
+    std::string oldProgram, oldCleanup, oldGitDir;
+    GitObjectSource source{.gitDir = root / "repo.git", .oid = hashString(HashAlgorithm::SHA1, "fixture")};
+
+    void SetUp() override
+    {
+        oldFeatures = experimentalFeatureSettings.experimentalFeatures.get();
+        oldProgram = gitSourceMaterializerSettings.program.get();
+        oldCleanup = gitSourceMaterializerSettings.cleanupProgram.get();
+        oldGitDir = gitSourceMaterializerSettings.gitDir.get();
+        auto features = oldFeatures;
+        features.insert(Xp::GitHashing);
+        experimentalFeatureSettings.experimentalFeatures = features;
+        createDirs(source.gitDir);
+        gitSourceMaterializerSettings.gitDir = source.gitDir.string();
+        configure("record-count", "cleanup-count");
+    }
+
+    void TearDown() override
+    {
+        gitSourceMaterializerSettings.program = oldProgram;
+        gitSourceMaterializerSettings.cleanupProgram = oldCleanup;
+        gitSourceMaterializerSettings.gitDir = oldGitDir;
+        experimentalFeatureSettings.experimentalFeatures = oldFeatures;
+    }
+
+    void configure(const std::string & materialize, const std::string & remove)
+    {
+        auto self = getSelfExe();
+        ASSERT_TRUE(self);
+        auto helper = self->parent_path() / "nix-store-git-source-test-helper";
+        ASSERT_TRUE(std::filesystem::is_regular_file(helper));
+        for (auto mode : {materialize, remove})
+            if (!pathExists(root / mode))
+                std::filesystem::create_symlink(helper, root / mode);
+        gitSourceMaterializerSettings.program = (root / materialize).string();
+        gitSourceMaterializerSettings.cleanupProgram = (root / remove).string();
+    }
+
+    ref<LocalStore> open()
+    {
+        return make_ref<LocalStore>(make_ref<LocalStoreConfig>(root / "store-root", StringMap{}));
+    }
+
+    StorePath expected(const StoreDirConfig & store)
+    {
+        return ValidPathInfo::makeGitSource(store, "source", source.oid).path;
+    }
+
+    void collect(LocalStore & store, const StorePath & path)
+    {
+        GCOptions options;
+        options.action = GCOptions::gcDeleteSpecific;
+        options.pathsToDelete.insert(path);
+        GCResults results;
+        store.collectGarbage(options, results);
+        EXPECT_TRUE(results.paths.contains(store.printStorePath(path)));
+    }
+};
+
+TEST_F(GitSourceImportTest, importsCachesAndReopensWithoutNarHash)
+{
+    std::optional<StorePath> path;
+    {
+        auto store = open();
+        path = store->addGitSource("source", source);
+        EXPECT_EQ(*path, expected(*store));
+        auto info = store->queryPathInfo(*path);
+        EXPECT_FALSE(info->narHash.has_value());
+        EXPECT_EQ(info->requireGitSourceHash(), source.oid);
+        EXPECT_EQ(info->narSize, 0u);
+        EXPECT_TRUE(pathExists(store->gitSourceStateDir / path->to_string()));
+        EXPECT_EQ(store->addGitSource("source", source), *path);
+        auto wrongRepo = source;
+        wrongRepo.gitDir = root / "other.git";
+        EXPECT_THROW(store->addGitSource("source", wrongRepo), Error);
+    }
+    {
+        auto store = open();
+        EXPECT_EQ(store->addGitSource("source", source), *path);
+        EXPECT_EQ(readFile(source.gitDir / "calls"), "call\n");
+    }
+}
+
+TEST_F(GitSourceImportTest, directoryIsTrustedWithoutTraversal)
+{
+    configure("directory", "cleanup-count");
+    auto store = open();
+    auto path = store->addGitSource("source", source);
+    EXPECT_FALSE(store->queryPathInfo(path)->narHash.has_value());
+    EXPECT_EQ(
+        std::filesystem::symlink_status(store->toRealPath(path) / "must-not-traverse").type(),
+        std::filesystem::file_type::fifo);
+    StringSink sink;
+    EXPECT_THROW(store->narFromPath(path, sink), Unsupported);
+    EXPECT_TRUE(sink.s.empty());
+}
+
+TEST_F(GitSourceImportTest, failedMaterializationUsesCleanupAndNeverRegisters)
+{
+    configure("fail", "cleanup-count");
+    auto store = open();
+    auto path = expected(*store);
+    EXPECT_THROW(store->addGitSource("source", source), ExecError);
+    EXPECT_FALSE(store->isValidPathUncached(path));
+    EXPECT_FALSE(pathExists(store->toRealPath(path)));
+    EXPECT_FALSE(pathExists(store->gitSourceStateDir / path.to_string()));
+    EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
+}
+
+TEST_F(GitSourceImportTest, failedCleanupSurvivesRestartAndIsRetriedBeforeImport)
+{
+    configure("fail", "cleanup-fail");
+    {
+        auto store = open();
+        auto path = expected(*store);
+        EXPECT_THROW(store->addGitSource("source", source), ExecError);
+        EXPECT_FALSE(store->isValidPathUncached(path));
+        EXPECT_TRUE(pathExists(store->toRealPath(path)));
+        EXPECT_TRUE(pathExists(store->gitSourceStateDir / path.to_string()));
+    }
+    configure("record-count", "cleanup-count");
+    auto store = open();
+    auto path = store->addGitSource("source", source);
+    EXPECT_TRUE(store->isValidPath(path));
+    EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
+    EXPECT_EQ(readFile(source.gitDir / "calls"), "call\n");
+}
+
+TEST_F(GitSourceImportTest, garbageCollectionDelegatesCleanup)
+{
+    std::optional<StorePath> path;
+    {
+        auto store = open();
+        path = store->addGitSource("source", source);
+    } // Release the temporary root before GC.
+    auto store = open();
+    collect(*store, *path);
+    EXPECT_FALSE(store->isValidPathUncached(*path));
+    EXPECT_FALSE(pathExists(store->toRealPath(*path)));
+    EXPECT_FALSE(pathExists(store->gitSourceStateDir / path->to_string()));
+    EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
+}
+
+TEST_F(GitSourceImportTest, garbageCollectionFailureRetainsMarkerAndCanRetry)
+{
+    std::optional<StorePath> path;
+    {
+        auto store = open();
+        path = store->addGitSource("source", source);
+    }
+    configure("record-count", "cleanup-fail");
+    {
+        auto store = open();
+        EXPECT_THROW(collect(*store, *path), ExecError);
+        EXPECT_FALSE(store->isValidPathUncached(*path));
+        EXPECT_TRUE(pathExists(store->toRealPath(*path)));
+        EXPECT_TRUE(pathExists(store->gitSourceStateDir / path->to_string()));
+    }
+    configure("record-count", "cleanup-count");
+    auto store = open();
+    collect(*store, *path);
+    EXPECT_FALSE(pathExists(store->toRealPath(*path)));
+    EXPECT_FALSE(pathExists(store->gitSourceStateDir / path->to_string()));
+}
+
+TEST_F(GitSourceImportTest, concurrentImportsRunHelperOnce)
+{
+    auto store = open();
+    auto first = std::async(std::launch::async, [&] { return store->addGitSource("source", source); });
+    auto second = std::async(std::launch::async, [&] { return store->addGitSource("source", source); });
+    EXPECT_EQ(first.get(), second.get());
+    EXPECT_EQ(readFile(source.gitDir / "calls"), "call\n");
+}
+
+TEST_F(GitSourceImportTest, repairDelegatesCleanupBeforeRematerializing)
+{
+    auto store = open();
+    auto path = store->addGitSource("source", source);
+    EXPECT_EQ(store->addGitSource("source", source, Repair), path);
+    EXPECT_EQ(readFile(source.gitDir / "calls"), "call\ncall\n");
+    EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
+    EXPECT_TRUE(store->isValidPathUncached(path));
+}
+
+TEST_F(GitSourceImportTest, repairRefusesReferencedSourceWithoutDeletingIt)
+{
+    auto store = open();
+    auto path = store->addGitSource("source", source);
+    auto hash = hashString(HashAlgorithm::SHA256, "referrer");
+    ValidPathInfo referrer{store->makeStorePath("source", hash, "referrer"), {*store, hash}};
+    referrer.references.insert(path);
+    store->registerValidPath(referrer);
+    EXPECT_THROW(store->addGitSource("source", source, Repair), Error);
+    EXPECT_TRUE(store->isValidPathUncached(path));
+    EXPECT_TRUE(pathExists(store->toRealPath(path)));
+    EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+}
+
+TEST_F(GitSourceImportTest, unmanagedCollisionIsNotDeleted)
+{
+    auto store = open();
+    auto path = expected(*store);
+    writeFile(store->toRealPath(path), "unmanaged");
+    EXPECT_THROW(store->addGitSource("source", source), Error);
+    EXPECT_EQ(readFile(store->toRealPath(path)), "unmanaged");
+    EXPECT_FALSE(pathExists(source.gitDir / "calls"));
+    EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+}
+
+TEST_F(GitSourceImportTest, pendingHelperOutputCannotBeReusedByNarIngestion)
+{
+    configure("fail", "cleanup-fail");
+    auto store = open();
+    auto path = expected(*store);
+    EXPECT_THROW(store->addGitSource("source", source), ExecError);
+    auto before = readFile(store->toRealPath(path));
+    auto info = ValidPathInfo::makeGitSource(*store, "source", source.oid);
+    info.narHash = hashString(HashAlgorithm::SHA256, "NAR");
+    info.narSize = 1;
+    StringSource nar(std::string_view{});
+    EXPECT_THROW(store->addToStore(info, nar, Repair, NoCheckSigs), Unsupported);
+    // A stale legacy .unpacked marker must not bypass the same guard in bulk
+    // imports. The source must never be read or accepted as a valid NAR.
+    auto unpacked = store->toRealPath(path);
+    unpacked += ".unpacked";
+    writeFile(unpacked, "");
+    Store::PathsSource sources;
+    sources.emplace_back(info, std::make_unique<StringSource>(std::string_view{}));
+    Activity act(*logger, actCopyPaths);
+    EXPECT_THROW(store->addMultipleToStore(std::move(sources), act, NoRepair, NoCheckSigs), Unsupported);
+    EXPECT_EQ(readFile(store->toRealPath(path)), before);
+    EXPECT_FALSE(store->isValidPathUncached(path));
+}
+
+TEST_F(GitSourceImportTest, garbageCollectionRetriesMarkerWithoutDestination)
+{
+    auto store = open();
+    auto path = expected(*store);
+    createDirs(store->gitSourceStateDir);
+    writeFile(store->gitSourceStateDir / path.to_string(), "");
+    GCOptions options;
+    GCResults results;
+    store->collectGarbage(options, results);
+    EXPECT_FALSE(pathExists(store->gitSourceStateDir / path.to_string()));
+    EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
+}
+
+TEST_F(GitSourceImportTest, existingNarBackedPathIsNotAdoptedOrMutated)
+{
+    auto store = open();
+    auto info = ValidPathInfo::makeGitSource(*store, "source", source.oid);
+    info.narHash = hashString(HashAlgorithm::SHA256, "legacy NAR");
+    info.narSize = 100;
+    writeFile(store->toRealPath(info.path), "legacy contents and mode");
+    store->registerValidPath(info);
+    EXPECT_THROW(store->addGitSource("source", source), Unsupported);
+    EXPECT_THROW(store->addGitSource("source", source, Repair), Unsupported);
+    EXPECT_EQ(store->queryPathInfo(info.path)->narHash, info.narHash);
+    EXPECT_EQ(readFile(store->toRealPath(info.path)), "legacy contents and mode");
+    EXPECT_FALSE(pathExists(source.gitDir / "calls"));
+    EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+}
+#endif
+
+} // namespace nix

@@ -20,6 +20,7 @@ TEST(GitSourceMaterializerSettings, disabled_and_relative_configuration_fails)
     GitSourceMaterializerSettings config;
     EXPECT_THROW(GitSourceMaterializer{config}, Error);
     config.gitDir = "/repo.git";
+    config.cleanupProgram = "/cleanup";
     config.program = "helper";
     EXPECT_THROW(GitSourceMaterializer{config}, Error);
     config.program = "/helper";
@@ -36,10 +37,13 @@ TEST(GitSourceMaterializerSettings, client_overrides_never_change_daemon_configu
 {
     auto oldProgram = gitSourceMaterializerSettings.program.get();
     auto oldGitDir = gitSourceMaterializerSettings.gitDir.get();
+    auto oldCleanup = gitSourceMaterializerSettings.cleanupProgram.get();
     Finally restore([&]() {
         gitSourceMaterializerSettings.program = oldProgram;
         gitSourceMaterializerSettings.gitDir = oldGitDir;
+        gitSourceMaterializerSettings.cleanupProgram = oldCleanup;
     });
+    gitSourceMaterializerSettings.cleanupProgram = "/daemon/cleanup";
     gitSourceMaterializerSettings.program = "/daemon/helper";
     gitSourceMaterializerSettings.gitDir = "/daemon/repo.git";
     for (auto trusted : {NotTrusted, Trusted}) {
@@ -47,10 +51,13 @@ TEST(GitSourceMaterializerSettings, client_overrides_never_change_daemon_configu
             {{"git-source-materializer", "/client/helper"},
              {"git-source-materializer-git-dir", "/client/repo.git"},
              {"extra-git-source-materializer", "/client/extra-helper"},
-             {"extra-git-source-materializer-git-dir", "/client/extra-repo.git"}},
+             {"extra-git-source-materializer-git-dir", "/client/extra-repo.git"},
+             {"git-source-cleanup", "/client/cleanup"},
+             {"extra-git-source-cleanup", "/client/extra-cleanup"}},
             trusted);
         EXPECT_EQ(gitSourceMaterializerSettings.program.get(), "/daemon/helper");
         EXPECT_EQ(gitSourceMaterializerSettings.gitDir.get(), "/daemon/repo.git");
+        EXPECT_EQ(gitSourceMaterializerSettings.cleanupProgram.get(), "/daemon/cleanup");
     }
     EXPECT_FALSE(gitSourceMaterializerSettings.isDaemonOnlySetting("keep-failed"));
 }
@@ -83,6 +90,8 @@ protected:
         root = createTempDir();
         cleanup = std::make_unique<AutoDelete>(root, true);
         config.gitDir = source.gitDir.string();
+        helper("cleanup");
+        config.cleanupProgram = config.program.get();
         helper("record");
     }
 
@@ -236,6 +245,54 @@ TEST_F(GitSourceMaterializerTest, missing_executable_fails_without_fallback)
     config.program = (root / "missing-executable").string();
     EXPECT_THROW(GitSourceMaterializer(config).materialize(source, root / "output"), ExecError);
     EXPECT_FALSE(std::filesystem::exists(root / "output"));
+}
+#endif
+
+#ifndef _WIN32
+TEST_F(GitSourceMaterializerTest, cleanup_is_idempotent_and_root_only)
+{
+    auto destination = root / "output";
+    GitSourceMaterializer runner(config);
+    runner.materialize(source, destination);
+    runner.cleanup(destination);
+    EXPECT_FALSE(std::filesystem::exists(destination));
+    EXPECT_NO_THROW(runner.cleanup(destination));
+}
+
+TEST_F(GitSourceMaterializerTest, cleanup_delegates_directory_and_dangling_symlink_removal)
+{
+    auto destination = root / "output";
+    helper("directory");
+    GitSourceMaterializer runner(config);
+    runner.materialize(source, destination);
+    runner.cleanup(destination); // Nix must not inspect the FIFO inside.
+    std::filesystem::create_symlink("missing", destination);
+    runner.cleanup(destination);
+    EXPECT_EQ(std::filesystem::symlink_status(destination).type(), std::filesystem::file_type::not_found);
+}
+
+TEST_F(GitSourceMaterializerTest, cleanup_failure_and_false_success_preserve_output)
+{
+    auto destination = root / "output";
+    writeFile(destination, "keep");
+    for (auto mode : {"cleanup-fail", "cleanup-noop"}) {
+        helper(mode);
+        config.cleanupProgram = config.program.get();
+        EXPECT_THROW(GitSourceMaterializer(config).cleanup(destination), Error);
+        EXPECT_EQ(readFile(destination), "keep");
+    }
+}
+
+TEST_F(GitSourceMaterializerTest, cleanup_configuration_is_required_and_snapshotted)
+{
+    auto destination = root / "output";
+    writeFile(destination, "keep");
+    GitSourceMaterializer runner(config);
+    config.cleanupProgram = "relative";
+    EXPECT_THROW(GitSourceMaterializer{config}, Error);
+    EXPECT_NO_THROW(runner.cleanup(destination));
+    config.cleanupProgram = "";
+    EXPECT_THROW(GitSourceMaterializer{config}, Error);
 }
 #endif
 

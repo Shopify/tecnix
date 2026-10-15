@@ -28,6 +28,8 @@ const WorkerProto::Version WorkerProto::latest = {
             std::string{WorkerProto::featureVersionedAddToStoreMultiple},
             std::string{WorkerProto::featureAddTempRoots},
             std::string{WorkerProto::featureQueryPathInfos},
+            std::string{WorkerProto::featureGitSourceMetadata},
+            std::string{WorkerProto::featureGitSourceImport},
         },
 };
 
@@ -52,6 +54,54 @@ std::partial_ordering WorkerProto::Version::operator<=>(const WorkerProto::Versi
     if (numCmp >= 0 && otherSubsetEq)
         return std::partial_ordering::greater;
     return std::partial_ordering::unordered;
+}
+
+bool WorkerProto::supportsGitSourceMetadata(const Version & version)
+{
+    return version.number >= Version::Number{1, 38} && version.features.contains(featureGitSourceMetadata);
+}
+
+void WorkerProto::requireGitSourceImport(const Version & version)
+{
+    if (!supportsGitSourceMetadata(version) || !version.features.contains(featureGitSourceImport))
+        throw Unsupported("peer does not support Git source imports; refusing NAR/copy fallback");
+}
+
+void WorkerProto::checkPathInfo(const Version & version, const UnkeyedValidPathInfo & info)
+{
+    if (info.narHash)
+        return;
+    if (!supportsGitSourceMetadata(version))
+        throw Unsupported("peer cannot represent Git-only source metadata");
+    info.requireGitSourceHash();
+}
+
+WorkerProto::GitSourceRequest
+WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig & store, ReadConn conn)
+{
+    requireGitSourceImport(conn.version);
+    auto name = readString(conn.from, 256);
+    auto gitDir = readString(conn.from, 4096);
+    auto encoded = readString(conn.from, 80);
+    auto oid = Hash::parseAnyPrefixed(encoded);
+    if (encoded != oid.to_string(HashFormat::Base16, true))
+        throw Error("non-canonical Git source object ID");
+    auto repair = readInt(conn.from);
+    if (repair > 1)
+        throw Error("invalid Git source repair flag");
+    ValidPathInfo::makeGitSource(store, name, oid);
+    return {.name = name, .source = {.gitDir = gitDir, .oid = oid}, .repair = bool(repair)};
+}
+
+void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
+    const StoreDirConfig & store, WriteConn conn, const GitSourceRequest & request)
+{
+    requireGitSourceImport(conn.version);
+    ValidPathInfo::makeGitSource(store, request.name, request.source.oid);
+    if (request.source.gitDir.string().size() > 4096)
+        throw Error("Git source repository path is too long");
+    conn.to << request.name << request.source.gitDir.string() << request.source.oid.to_string(HashFormat::Base16, true)
+            << request.repair;
 }
 
 /* protocol-specific definitions */
@@ -329,16 +379,21 @@ void WorkerProto::Serialise<BuildResult>::write(
 ValidPathInfo WorkerProto::Serialise<ValidPathInfo>::read(const StoreDirConfig & store, ReadConn conn)
 {
     auto path = WorkerProto::Serialise<StorePath>::read(store, conn);
-    return ValidPathInfo{
+    ValidPathInfo info{
         std::move(path),
         WorkerProto::Serialise<UnkeyedValidPathInfo>::read(store, conn),
     };
+    if (!info.narHash)
+        info.validateGitSource(store);
+    return info;
 }
 
 void WorkerProto::Serialise<ValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const ValidPathInfo & pathInfo)
 {
-    pathInfo.requireNarHash(); // Reject before emitting any part of a legacy record.
+    checkPathInfo(conn.version, pathInfo);
+    if (!pathInfo.narHash)
+        pathInfo.validateGitSource(store);
     WorkerProto::write(store, conn, pathInfo.path);
     WorkerProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(pathInfo));
 }
@@ -346,8 +401,12 @@ void WorkerProto::Serialise<ValidPathInfo>::write(
 UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const StoreDirConfig & store, ReadConn conn)
 {
     auto deriver = WorkerProto::Serialise<std::optional<StorePath>>::read(store, conn);
-    auto narHash = Hash::parseAny(readString(conn.from), HashAlgorithm::SHA256);
-    UnkeyedValidPathInfo info(store, narHash);
+    auto encodedHash = readString(conn.from);
+    bool gitOnly = encodedHash.starts_with("git:");
+    if (gitOnly && !supportsGitSourceMetadata(conn.version))
+        throw Unsupported("peer sent unnegotiated Git-only source metadata");
+    UnkeyedValidPathInfo info(
+        store, gitOnly ? std::nullopt : std::make_optional(Hash::parseAny(encodedHash, HashAlgorithm::SHA256)));
     info.deriver = std::move(deriver);
     info.references = WorkerProto::Serialise<StorePathSet>::read(store, conn);
     conn.from >> info.registrationTime >> info.narSize;
@@ -358,15 +417,19 @@ UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const St
     }
     if (conn.version.features.contains(WorkerProto::featureProvenance))
         info.provenance = Provenance::from_json_str_optional(readString(conn.from));
+    if (gitOnly)
+        info.setDatabaseHash(encodedHash);
     return info;
 }
 
 void WorkerProto::Serialise<UnkeyedValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const UnkeyedValidPathInfo & pathInfo)
 {
-    const auto & narHash = pathInfo.requireNarHash();
+    checkPathInfo(conn.version, pathInfo);
     WorkerProto::write(store, conn, pathInfo.deriver);
-    conn.to << narHash.to_string(HashFormat::Base16, false);
+    // Ordinary records keep their byte-for-byte legacy encoding. Only peers
+    // negotiating the Git descriptor extension may send the tagged variant.
+    conn.to << (pathInfo.narHash ? pathInfo.narHash->to_string(HashFormat::Base16, false) : pathInfo.databaseHash());
     WorkerProto::write(store, conn, pathInfo.references);
     conn.to << pathInfo.registrationTime << pathInfo.narSize;
     if (conn.version >= WorkerProto::Version{.number = {1, 16}}) {

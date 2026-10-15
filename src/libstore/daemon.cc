@@ -337,6 +337,23 @@ static void performOp(
         break;
     }
 
+    case WorkerProto::Op::AddGitSource: {
+        auto request = WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(*store, rconn);
+        logger->startWork();
+        if (recursive)
+            throw Unsupported("Git source imports are not supported by recursive stores");
+        // An object ID is not authorization to read the daemon's repository.
+        // Until repository-level authorization exists, require a trusted client.
+        if (!trusted)
+            throw Error("Git source imports currently require a trusted daemon client");
+        auto path = store->addGitSource(request.name, request.source, RepairFlag(request.repair));
+        auto info = store->queryPathInfo(path);
+        WorkerProto::checkPathInfo(conn.protoVersion, *info);
+        logger->stopWork();
+        WorkerProto::write(*store, wconn, *info);
+        break;
+    }
+
     case WorkerProto::Op::QueryDeriver: {
         auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
         logger->startWork();
@@ -813,7 +830,7 @@ static void performOp(
         logger->startWork();
         try {
             info = store->queryPathInfo(path);
-            info->requireNarHash(); // Fail in the work/error frame, before a success response.
+            WorkerProto::checkPathInfo(conn.protoVersion, *info);
         } catch (InvalidPath &) {
         }
         logger->stopWork();
@@ -840,7 +857,7 @@ static void performOp(
                         paths, [&](std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> results) {
                             for (auto & [path, info] : results)
                                 if (info) {
-                                    info->requireNarHash();
+                                    WorkerProto::checkPathInfo(conn.protoVersion, *info);
                                     infos.push_back(*info);
                                 }
                         });
@@ -1049,6 +1066,10 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
     auto version = WorkerProto::latest;
     if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
         version.features.erase(std::string(WorkerProto::featureProvenance));
+    if (!experimentalFeatureSettings.isEnabled(Xp::GitHashing))
+        version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
+    if (!trusted || recursive || !store->supportsGitSourceImports() || !WorkerProto::supportsGitSourceMetadata(version))
+        version.features.erase(std::string(WorkerProto::featureGitSourceImport));
     conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, version);
 
     if (conn.protoVersion.number < WorkerProto::minimum.number)

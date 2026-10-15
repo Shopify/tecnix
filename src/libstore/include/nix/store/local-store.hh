@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/store/sqlite.hh"
+#include "nix/store/git-source-materializer.hh"
 
 #include "nix/store/pathlocks.hh"
 #include "nix/store/store-api.hh"
@@ -191,6 +192,8 @@ private:
      */
     AutoCloseFD globalLock;
 
+    const std::optional<GitSourceMaterializer> gitSourceMaterializer;
+
     struct State
     {
         /**
@@ -239,6 +242,7 @@ public:
     const std::filesystem::path schemaPath;
     const std::filesystem::path tempRootsDir;
     const std::filesystem::path fnTempRoots;
+    const std::filesystem::path gitSourceStateDir;
 
 private:
 
@@ -284,6 +288,10 @@ public:
     bool pathInfoIsUntrusted(const ValidPathInfo &) override;
     bool realisationIsUntrusted(const Realisation &) override;
 
+    bool supportsGitSourceImports() const override;
+    StorePath
+    addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
+
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
     void
@@ -315,6 +323,14 @@ private:
      * `addToStore()` and `addMultipleToStore()`.
      */
     void doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair);
+
+    // Lifecycle markers are not source identity metadata. They outlive validity
+    // and crashes so no failed/mounted helper output reaches native deletion.
+    std::filesystem::path gitSourceMarker(const StorePath & path) const;
+    bool hasGitSourceMarker(const StorePath & path) const;
+    void markGitSource(const StorePath & path);
+    void prepareGitSourceDeletion(const StorePath & path);
+    void cleanupGitSource(const StorePath & path); // Caller holds the output lock.
 
     /**
      * The path of the marker file (`<realPath>.unpacked`) used to record

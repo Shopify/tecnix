@@ -250,4 +250,103 @@ TEST_F(GitSourcePathInfoTest, legacyJsonRoundTrip)
     }
 }
 
+static WorkerProto::Version gitMetadataVersion()
+{
+    return {.number = {1, 38}, .features = {std::string(WorkerProto::featureGitSourceMetadata)}};
+}
+
+TEST_F(GitSourcePathInfoTest, negotiatedGitMetadataRoundTrip)
+{
+    auto version = gitMetadataVersion();
+    for (auto algo : {HashAlgorithm::SHA1, HashAlgorithm::SHA256}) {
+        auto info = gitInfo(algo);
+        StringSink sink;
+        WorkerProto::write(store, {.to = sink, .version = version}, info);
+        StringSource source(sink.s);
+        auto decoded = WorkerProto::Serialise<ValidPathInfo>::read(store, {.from = source, .version = version});
+        EXPECT_EQ(decoded, info);
+        EXPECT_FALSE(decoded.narHash.has_value());
+        EXPECT_EQ(decoded.narSize, 0u);
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, negotiatedOrdinaryMetadataBytesUnchanged)
+{
+    auto version = gitMetadataVersion();
+    auto legacy = version;
+    legacy.features.clear();
+    auto info = narInfo();
+    StringSink a, b;
+    WorkerProto::write(store, {.to = a, .version = version}, info);
+    WorkerProto::write(store, {.to = b, .version = legacy}, info);
+    EXPECT_EQ(a.s, b.s);
+}
+
+TEST_F(GitSourcePathInfoTest, unnegotiatedAndCorruptDescriptorsAreRejected)
+{
+    auto version = gitMetadataVersion();
+    auto legacy = version;
+    legacy.features.clear();
+    auto info = gitInfo();
+    StringSink sink;
+    WorkerProto::write(store, {.to = sink, .version = version}, info);
+    StringSource unnegotiated(sink.s);
+    EXPECT_THROW(WorkerProto::Serialise<ValidPathInfo>::read(store, {.from = unnegotiated, .version = legacy}), Error);
+    auto start = sink.s.find("git:sha1:");
+    ASSERT_NE(start, std::string::npos);
+    sink.s[start + 9] = sink.s[start + 9] == '0' ? '1' : '0';
+    StringSource corrupt(sink.s);
+    EXPECT_THROW(WorkerProto::Serialise<ValidPathInfo>::read(store, {.from = corrupt, .version = version}), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, negotiatedWriterRejectsIncorrectStorePathBeforeWriting)
+{
+    auto version = gitMetadataVersion();
+    auto info = gitInfo();
+    info.path = gitInfo(HashAlgorithm::SHA256).path;
+    StringSink sink;
+    EXPECT_THROW(WorkerProto::write(store, {.to = sink, .version = version}, info), Error);
+    EXPECT_TRUE(sink.s.empty());
+}
+
+TEST_F(GitSourcePathInfoTest, importRequestRequiresBothCapabilitiesBeforeWriting)
+{
+    WorkerProto::GitSourceRequest request{
+        .name = "source", .source = {.gitDir = "/repo.git", .oid = gitInfo().ca->hash}};
+    auto version = gitMetadataVersion();
+    StringSink sink;
+    EXPECT_THROW(WorkerProto::write(store, {.to = sink, .version = version}, request), Unsupported);
+    EXPECT_TRUE(sink.s.empty());
+    version.features = {std::string(WorkerProto::featureGitSourceImport)};
+    EXPECT_THROW(WorkerProto::write(store, {.to = sink, .version = version}, request), Unsupported);
+    EXPECT_TRUE(sink.s.empty());
+    version.features.insert(std::string(WorkerProto::featureGitSourceMetadata));
+    version.number.minor = 37;
+    EXPECT_THROW(WorkerProto::write(store, {.to = sink, .version = version}, request), Unsupported);
+    EXPECT_TRUE(sink.s.empty());
+}
+
+TEST_F(GitSourcePathInfoTest, importRequestRoundTripAndInvalidName)
+{
+    auto version = gitMetadataVersion();
+    version.features.insert(std::string(WorkerProto::featureGitSourceImport));
+    for (auto algo : {HashAlgorithm::SHA1, HashAlgorithm::SHA256}) {
+        WorkerProto::GitSourceRequest request{
+            .name = "source", .source = {.gitDir = "/repo.git", .oid = gitInfo(algo).ca->hash}, .repair = true};
+        StringSink sink;
+        WorkerProto::write(store, {.to = sink, .version = version}, request);
+        StringSource source(sink.s);
+        auto decoded =
+            WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(store, {.from = source, .version = version});
+        EXPECT_EQ(decoded.name, request.name);
+        EXPECT_EQ(decoded.source.gitDir, request.source.gitDir);
+        EXPECT_EQ(decoded.source.oid, request.source.oid);
+        EXPECT_TRUE(decoded.repair);
+        request.name = "../outside";
+        StringSink invalid;
+        EXPECT_THROW(WorkerProto::write(store, {.to = invalid, .version = version}, request), Error);
+        EXPECT_TRUE(invalid.s.empty());
+    }
+}
+
 } // namespace nix

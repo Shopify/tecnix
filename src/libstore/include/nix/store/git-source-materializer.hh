@@ -20,12 +20,33 @@ struct GitSourceMaterializerSettings : Config
 
           This executable is trusted: Nix does not hash or recursively inspect
           its output. It must return only when the destination is ready and
-          immutable, and reject objects other than trees or blobs. Standalone
-          blobs are regular files, regardless of their original Git entry mode.
+          immutable, retain any objects/resources it needs until cleanup, and
+          reject objects other than trees or blobs. Standalone blobs are regular
+          files, regardless of their original Git entry mode.
+
+          The PoC import RPC requires a trusted daemon client. A repository path
+          and object ID are not repository-level authorization.
 
           Client overrides, including those of trusted clients, are ignored.
-          This is preparatory configuration; store registration and the daemon
-          import operation are not implemented yet.
+          Requires git-source-cleanup as well. The helper must create the
+          destination safely without following a pre-existing symlink.
+        )"};
+
+    Setting<std::string> cleanupProgram{
+        this,
+        "",
+        "git-source-cleanup",
+        R"(
+          Absolute daemon-owned executable for unmounting and deleting Git source
+          materializations. Invoked directly as `executable destination`, with
+          empty stdin, cwd /, and only the configured GIT_DIR in its environment.
+
+          It must be idempotent, handle partial/absent destinations, stop any
+          writers/detached workers, release mounts/resources, and return only
+          when the destination is absent and cannot reappear from old work.
+          Used for failed imports, retries, repair and garbage collection.
+          Nix never recursively removes helper output. A failed cleanup leaves
+          a durable marker for retry. Client overrides are always ignored.
         )"};
 
     Setting<std::string> gitDir{
@@ -52,16 +73,27 @@ extern GitSourceMaterializerSettings gitSourceMaterializerSettings;
 /**
  * Immutable snapshot of daemon-owned configuration. Not a store import API:
  * the caller must own the path lock, temporary root, destination and cleanup.
- * This class neither registers validity nor removes failed output (which may
- * be a mount). Do not connect it to imports before those pieces are ready.
+ * This class does not register validity. Cleanup is delegated to a separate
+ * trusted executable, never to native recursive removal.
  */
 class GitSourceMaterializer
 {
     const std::filesystem::path program;
+    const std::filesystem::path cleanupProgram;
     const std::filesystem::path gitDir;
 
 public:
     explicit GitSourceMaterializer(const GitSourceMaterializerSettings & settings);
+
+    /** Validate repository agreement even on a cache hit. */
+    void validateSource(const GitObjectSource & source) const;
+
+    /** Root-only checks; symlinks (including dangling ones) count as occupied. */
+    static bool destinationExists(const std::filesystem::path & destination);
+    static void checkReady(const std::filesystem::path & destination);
+
+    /** Delegate all unmount/removal, then require absence of the destination root. */
+    void cleanup(const std::filesystem::path & destination) const;
 
     /**
      * No executable or helper environment is accepted on a request. The

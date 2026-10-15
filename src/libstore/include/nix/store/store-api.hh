@@ -621,6 +621,11 @@ public:
      * The executable is store/daemon configuration, never a client argument.
      * Stores without Git source support fail explicitly.
      */
+    virtual bool supportsGitSourceImports() const
+    {
+        return false;
+    }
+
     virtual StorePath addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair)
     {
         unsupported("addGitSource");

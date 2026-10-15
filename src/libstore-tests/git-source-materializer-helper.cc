@@ -16,9 +16,31 @@ int main(int argc, char ** argv)
 #ifdef _WIN32
     return 77;
 #else
+    auto mode = std::filesystem::path(argv[0]).filename().string();
+    if (mode.starts_with("cleanup")) {
+        if (argc != 2 || !std::getenv("GIT_DIR") || std::filesystem::current_path() != "/"
+            || std::cin.get() != std::char_traits<char>::eof())
+            return 86;
+        unsigned int variables = 0;
+        for (auto entry = environ; *entry; entry++)
+            variables++;
+        if (variables != 1)
+            return 87;
+        if (mode == "cleanup-fail") {
+            std::cerr << "cleanup-failed";
+            return 44;
+        }
+        if (mode == "cleanup-noop")
+            return 0;
+        if (mode == "cleanup-count")
+            std::ofstream(std::filesystem::path(std::getenv("GIT_DIR")) / "cleanups", std::ios::app) << "cleanup\n";
+        // Traversal here belongs to the *trusted external helper*, not Nix.
+        // A real helper must unmount before deleting and handle its resources.
+        std::filesystem::remove_all(argv[1]);
+        return 0;
+    }
     if (argc != 3)
         return 80;
-    auto mode = std::filesystem::path(argv[0]).filename().string();
     auto destination = std::filesystem::path(argv[2]);
     if (mode == "no-output")
         return 0;
@@ -46,6 +68,8 @@ int main(int argc, char ** argv)
     auto gitDir = std::getenv("GIT_DIR");
     if (!gitDir)
         return 82;
+    if (mode == "record-count")
+        std::ofstream(std::filesystem::path(gitDir) / "calls", std::ios::app) << "call\n";
     unsigned int variables = 0;
     for (auto entry = environ; *entry; entry++)
         variables++;

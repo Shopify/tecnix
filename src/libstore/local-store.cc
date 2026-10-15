@@ -122,6 +122,13 @@ LocalStore::LocalStore(ref<const Config> config)
     : Store{*config}
     , LocalFSStore{*config}
     , config{config}
+    , gitSourceMaterializer([]() -> std::optional<GitSourceMaterializer> {
+        if (gitSourceMaterializerSettings.program.get().empty()
+            && gitSourceMaterializerSettings.cleanupProgram.get().empty())
+            return std::nullopt;
+        experimentalFeatureSettings.require(Xp::GitHashing);
+        return GitSourceMaterializer(gitSourceMaterializerSettings);
+    }())
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -129,6 +136,7 @@ LocalStore::LocalStore(ref<const Config> config)
     , schemaPath(dbDir / "schema")
     , tempRootsDir(config->stateDir.get() / "temproots")
     , fnTempRoots(tempRootsDir / std::to_string(getpid()))
+    , gitSourceStateDir(config->stateDir.get() / "git-source-materializations")
     , activeBuildsDir(config->stateDir.get() / "active-builds")
 {
     auto state(_state->lock());
@@ -407,6 +415,16 @@ AutoCloseFD LocalStore::openGCLock()
 
 void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath)
 {
+    if (auto storePath = maybeParseStorePath(storeDir + "/" + path.filename().string());
+        storePath && hasGitSourceMarker(*storePath)) {
+        if (path != toRealPath(*storePath))
+            throw Error("refusing Git source cleanup outside its store destination");
+        PathLocks lock({path});
+        cleanupGitSource(*storePath);
+        lock.setDeletion(true);
+        bytesFreed = 0; // Unknown; never traverse the source to account for bytes.
+        return;
+    }
     try {
         deletePath(path, bytesFreed);
     } catch (SystemError & e) {
@@ -933,7 +951,8 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
        be fsync-ed.  So some may want to fsync them before registering
        the validity, at the expense of some speed of the path
        registering operation. */
-    if (config->getLocalSettings().syncBeforeRegistering)
+    if (config->getLocalSettings().syncBeforeRegistering
+        && std::any_of(infos.begin(), infos.end(), [](const auto & entry) { return entry.second.narHash.has_value(); }))
         sync();
 #endif
 
@@ -1044,6 +1063,8 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
 
     auto realPath = toRealPath(info.path);
 
+    if (hasGitSourceMarker(info.path))
+        throw Unsupported("cannot overwrite helper-owned Git source through NAR ingestion");
     // TODO: make repair more safe: write to a temporary location first before renaming/deleting.
     deletePath(realPath);
 
@@ -1231,6 +1252,8 @@ void LocalStore::addMultipleToStore(
             continue;
         }
 
+        if (hasGitSourceMarker(info.path))
+            throw Unsupported("cannot reuse or overwrite helper-owned Git source through NAR ingestion");
         info.ultimate = false;
         toWrite.push_back(item);
     }
@@ -1419,6 +1442,8 @@ StorePath LocalStore::addToStoreFromDump(
 
         /* The path may have been created by another process in the meantime, so check again. */
         if (repair || !isValidPathUncached(dstPath)) {
+            if (hasGitSourceMarker(dstPath))
+                throw Unsupported("cannot overwrite helper-owned Git source through native source ingestion");
 
             deletePath(realPath);
 

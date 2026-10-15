@@ -1,0 +1,133 @@
+#include "nix/store/local-store.hh"
+#include "nix/util/file-system.hh"
+#include "nix/util/signals.hh"
+
+namespace nix {
+
+bool LocalStore::supportsGitSourceImports() const
+{
+#ifndef _WIN32
+    // Overlay stores need their own lifecycle implementation.
+    return gitSourceMaterializer.has_value() && !config->getReadOnly() && typeid(*this) == typeid(LocalStore);
+#else
+    return false;
+#endif
+}
+
+std::filesystem::path LocalStore::gitSourceMarker(const StorePath & path) const
+{
+    return gitSourceStateDir / path.to_string();
+}
+
+bool LocalStore::hasGitSourceMarker(const StorePath & path) const
+{
+    return GitSourceMaterializer::destinationExists(gitSourceMarker(path));
+}
+
+void LocalStore::markGitSource(const StorePath & path)
+{
+    if (hasGitSourceMarker(path))
+        return;
+    createDirs(gitSourceStateDir);
+    // Persist the parent entry and marker before the helper can create output.
+    // This synchronises only daemon-owned lifecycle metadata, never the source.
+    openDirectory(gitSourceStateDir.parent_path()).fsync();
+    writeFile(gitSourceMarker(path), "", 0600, FsSync::Yes);
+    openDirectory(gitSourceStateDir).fsync();
+}
+
+void LocalStore::prepareGitSourceDeletion(const StorePath & path)
+{
+    auto marked = hasGitSourceMarker(path);
+    if (!marked) {
+        auto info = maybeQueryPathInfo(path);
+        if (!info || info->narHash)
+            return;
+    }
+    if (!gitSourceMaterializer)
+        throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
+    // Must survive invalidation: GC removes the validity row before deleting.
+    if (!marked)
+        markGitSource(path);
+}
+
+void LocalStore::cleanupGitSource(const StorePath & path)
+{
+    if (!gitSourceMaterializer)
+        throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
+    gitSourceMaterializer->cleanup(toRealPath(path));
+    std::error_code ec;
+    std::filesystem::remove(gitSourceMarker(path), ec);
+    if (ec)
+        throw SystemError(ec, "removing Git source lifecycle marker");
+    openDirectory(gitSourceStateDir).fsync();
+}
+
+StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
+{
+    if (!supportsGitSourceImports())
+        throw Unsupported("Git source imports require a writable local store and both daemon-configured executables");
+    experimentalFeatureSettings.require(Xp::GitHashing);
+    gitSourceMaterializer->validateSource(source); // Also enforced on cache hits.
+    auto info = ValidPathInfo::makeGitSource(*this, name, source.oid);
+    auto realPath = toRealPath(info.path);
+
+    addTempRoot(info.path); // Before the lock: cooperate with an active GC.
+    PathLocks lock({realPath});
+    lock.setDeletion(true);
+    invalidatePathInfoCacheFor(info.path);
+    auto existing = maybeQueryPathInfo(info.path);
+    if (existing) {
+        if (existing->ca != info.ca || !existing->references.empty())
+            throw Error("existing store path does not match the requested Git object");
+        // Legacy Git-CA paths may preserve a standalone blob's root mode.
+        // They were not produced under this helper contract. Do not adopt or
+        // mutate them; use an isolated store rather than changing their meaning.
+        if (existing->narHash)
+            throw Unsupported("Git source import cannot adopt or replace an existing NAR-backed path");
+        if (!repair) {
+            GitSourceMaterializer::checkReady(realPath);
+            return info.path;
+        }
+        // PoC repair deliberately refuses a referenced source. Do not drop
+        // reference edges or leave a validity row pointing at partial output.
+        prepareGitSourceDeletion(info.path);
+        invalidatePathChecked(info.path);
+    }
+
+    // A marker without validity is an interrupted/failed attempt. Never reuse
+    // its output, even if a regular file or directory happens to exist.
+    if (hasGitSourceMarker(info.path))
+        cleanupGitSource(info.path);
+    if (GitSourceMaterializer::destinationExists(realPath))
+        throw Error("refusing to replace unregistered, unmanaged destination '%s'", realPath.string());
+
+    markGitSource(info.path);
+    try {
+        gitSourceMaterializer->materialize(source, realPath);
+        checkInterrupt();
+        registerValidPath(info);
+    } catch (...) {
+        auto failure = std::current_exception();
+        // Cancellation may also interrupt cleanup. In that case the durable
+        // marker remains, and the next import or GC retries the cleanup.
+        invalidatePathInfoCacheFor(info.path);
+        try {
+            // Registration may have committed before an error was observed.
+            // Never remove output that is still registered (or whose database
+            // state we cannot determine). Also discard optimistic cache entries
+            // left by a rolled-back registration transaction.
+            if (!isValidPathUncached(info.path))
+                cleanupGitSource(info.path);
+        } catch (std::exception & cleanupError) {
+            warn(
+                "Git source cleanup failed for '%s'; retaining lifecycle marker for retry: %s",
+                realPath.string(),
+                cleanupError.what());
+        }
+        std::rethrow_exception(failure);
+    }
+    return info.path;
+}
+
+} // namespace nix
