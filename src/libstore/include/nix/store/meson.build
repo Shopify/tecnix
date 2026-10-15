@@ -48,6 +48,7 @@ headers = [ config_pub_h ] + files(
   'gcs-url.hh',
   'global-paths.hh',
   'globals.hh',
+  'git-source-materializer.hh',
   'http-binary-cache-store.hh',
   'indirect-root-store.hh',
   'keys.hh',
