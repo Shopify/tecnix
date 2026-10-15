@@ -325,6 +325,7 @@ ref<const ValidPathInfo> BinaryCacheStore::addToStoreCommon(
 void BinaryCacheStore::addToStore(
     const ValidPathInfo & info, Source & narSource, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    info.requireNarHash();
     if (!repair && isValidPath(info.path))
         return;
 
@@ -340,6 +341,8 @@ void BinaryCacheStore::addToStore(
 void BinaryCacheStore::addMultipleToStore(
     PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     /* Index the paths to copy by store path so the graph nodes below
        can look up each path's info (NAR size, references) and source. */
     std::map<StorePath, std::pair<ValidPathInfo, std::unique_ptr<Source>> *> infosMap;

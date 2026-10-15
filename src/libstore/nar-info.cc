@@ -108,6 +108,7 @@ NarInfo::NarInfo(const StoreDirConfig & store, const std::string & s, const std:
 
 std::string NarInfo::to_string(const StoreDirConfig & store) const
 {
+    const auto & narHash = requireNarHash();
     std::string res;
     res += "StorePath: " + store.printStorePath(path) + "\n";
     res += "URL: " + url + "\n";

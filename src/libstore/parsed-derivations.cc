@@ -67,7 +67,7 @@ static nlohmann::json pathInfoToJSON(Store & store, const StorePathSet & storePa
 
         auto & jsonPath = jsonList.emplace_back(json::object());
 
-        jsonPath["narHash"] = info->narHash.to_string(HashFormat::Nix32, true);
+        jsonPath["narHash"] = info->requireNarHash().to_string(HashFormat::Nix32, true);
         jsonPath["narSize"] = info->narSize;
 
         {
@@ -90,6 +90,7 @@ static nlohmann::json pathInfoToJSON(Store & store, const StorePathSet & storePa
             store.computeFSClosure(info->path, closure, false, false);
             for (auto & p : closure) {
                 auto info = store.queryPathInfo(p);
+                info->requireNarHash();
                 totalNarSize += info->narSize;
             }
             totalNarSize;

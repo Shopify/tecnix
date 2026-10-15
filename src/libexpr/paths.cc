@@ -105,7 +105,7 @@ StorePath EvalState::mountInput(
             throw Error("NAR-pinned inputs are unsupported with git-source-imports");
         if (!_narHash) {
             if (store->isValidPath(storePath))
-                _narHash = store->queryPathInfo(storePath)->narHash;
+                _narHash = store->queryPathInfo(storePath)->requireNarHash();
             else
                 _narHash = fetchToStore2(fetchSettings, *store, accessor, FetchMode::DryRun, input.getName()).second;
         }

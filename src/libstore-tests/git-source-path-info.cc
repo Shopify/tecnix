@@ -1,0 +1,253 @@
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include "nix/store/nar-info.hh"
+#include "nix/store/store-api.hh"
+#include "nix/store/worker-protocol.hh"
+#include "nix/store/worker-protocol-impl.hh"
+#include "nix/store/serve-protocol.hh"
+#include "nix/store/serve-protocol-impl.hh"
+
+namespace nix {
+
+class GitSourcePathInfoTest : public ::testing::Test
+{
+protected:
+    std::string storeDir = "/nix/store";
+    StoreDirConfig store{storeDir};
+    std::set<ExperimentalFeature> previousFeatures;
+
+    void SetUp() override
+    {
+        previousFeatures = experimentalFeatureSettings.experimentalFeatures.get();
+        auto enabled = previousFeatures;
+        enabled.insert(Xp::GitHashing);
+        experimentalFeatureSettings.experimentalFeatures = enabled;
+    }
+
+    void TearDown() override
+    {
+        experimentalFeatureSettings.experimentalFeatures = previousFeatures;
+    }
+
+    ValidPathInfo gitInfo(HashAlgorithm algo = HashAlgorithm::SHA1)
+    {
+        return ValidPathInfo::makeGitSource(store, "source", hashString(algo, "object identity"));
+    }
+
+    ValidPathInfo narInfo()
+    {
+        return ValidPathInfo{gitInfo().path, UnkeyedValidPathInfo{store, hashString(HashAlgorithm::SHA256, "NAR")}};
+    }
+};
+
+TEST_F(GitSourcePathInfoTest, legacyHashEncodingUnchanged)
+{
+    auto info = narInfo();
+    auto expected = info.requireNarHash();
+    EXPECT_EQ(info.databaseHash(), expected.to_string(HashFormat::Base16, true));
+    info.setDatabaseHash(expected.to_string(HashFormat::Nix32, true));
+    EXPECT_EQ(info.requireNarHash(), expected);
+    EXPECT_THROW(info.requireGitSourceHash(), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, legacyGitCAWithNarMetadataIsStillNarBacked)
+{
+    auto info = gitInfo();
+    info.narHash = hashString(HashAlgorithm::SHA256, "real NAR");
+    info.narSize = 100;
+    auto encoded = info.databaseHash();
+    EXPECT_TRUE(encoded.starts_with("sha256:"));
+    info.setDatabaseHash(encoded);
+    EXPECT_TRUE(info.narHash.has_value());
+    EXPECT_NO_THROW(info.fingerprint(store));
+}
+
+TEST_F(GitSourcePathInfoTest, taggedSha1AndSha256RoundTrip)
+{
+    for (auto algo : {HashAlgorithm::SHA1, HashAlgorithm::SHA256}) {
+        auto info = gitInfo(algo);
+        auto encoded = "git:" + info.ca->hash.to_string(HashFormat::Base16, true);
+        EXPECT_EQ(info.databaseHash(), encoded);
+        EXPECT_FALSE(info.narHash.has_value());
+        EXPECT_EQ(info.narSize, 0u);
+        auto decoded = narInfo();
+        decoded.path = info.path;
+        decoded.ca = info.ca;
+        decoded.setDatabaseHash(encoded);
+        EXPECT_FALSE(decoded.narHash.has_value());
+        EXPECT_EQ(decoded.requireGitSourceHash(), info.ca->hash);
+        EXPECT_NO_THROW(decoded.validateGitSource(store));
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsMalformedAndNonCanonicalTags)
+{
+    auto info = gitInfo();
+    for (auto encoded : {
+             std::string("git:"),
+             std::string("git:sha1:abc"),
+             std::string("git:sha1:") + std::string(40, 'A'),
+             "git:" + info.ca->hash.to_string(HashFormat::Nix32, true),
+             "git:" + info.ca->hash.to_string(HashFormat::SRI, true),
+             std::string("git:md5:") + std::string(32, '0'),
+             std::string("git:sha512:") + std::string(128, '0'),
+         }) {
+        SCOPED_TRACE(encoded);
+        EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsMissingOrNonGitContentAddress)
+{
+    auto info = gitInfo();
+    auto encoded = info.databaseHash();
+    info.ca.reset();
+    EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+    EXPECT_THROW(info.databaseHash(), Error);
+    info.ca = ContentAddress{
+        .method = ContentAddressMethod::Raw::NixArchive, .hash = hashString(HashAlgorithm::SHA256, "NAR")};
+    EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsMismatchedObjectAndAlgorithm)
+{
+    auto info = gitInfo();
+    EXPECT_THROW(
+        info.setDatabaseHash("git:" + hashString(HashAlgorithm::SHA1, "different").to_string(HashFormat::Base16, true)),
+        Error);
+    EXPECT_THROW(info.setDatabaseHash(gitInfo(HashAlgorithm::SHA256).databaseHash()), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, failedDecodeDoesNotEraseExistingNarMetadata)
+{
+    auto info = narInfo();
+    auto oldHash = info.narHash;
+    EXPECT_THROW(info.setDatabaseHash(gitInfo().databaseHash()), Error);
+    EXPECT_EQ(info.narHash, oldHash);
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsNarSizeReferencesAndDeriver)
+{
+    auto pristine = gitInfo();
+    auto encoded = pristine.databaseHash();
+    for (int field = 0; field != 3; ++field) {
+        auto info = pristine;
+        if (field == 0)
+            info.narSize = 1;
+        else if (field == 1)
+            info.references.insert(narInfo().path);
+        else
+            info.deriver = StorePath("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-drv.drv");
+        EXPECT_THROW(info.databaseHash(), Error);
+        EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsNarSignaturesAndUltimateFlag)
+{
+    auto info = gitInfo();
+    auto encoded = info.databaseHash();
+    info.sigs.insert(Signature{.keyName = "key", .sig = std::string(64, '\0')});
+    EXPECT_THROW(info.databaseHash(), Error);
+    EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+    info.sigs.clear();
+    info.ultimate = true;
+    EXPECT_THROW(info.databaseHash(), Error);
+    EXPECT_THROW(info.setDatabaseHash(encoded), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, validatesStorePathAndStoreDirectory)
+{
+    auto info = gitInfo();
+    info.path = gitInfo(HashAlgorithm::SHA256).path;
+    EXPECT_THROW(info.validateGitSource(store), Error);
+    info = gitInfo();
+    info.storeDir = "/other/store";
+    EXPECT_THROW(info.validateGitSource(store), Error);
+    EXPECT_THROW(ValidPathInfo::makeGitSource(store, "source.drv", info.ca->hash), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, rejectsNarDependentRepresentations)
+{
+    auto info = gitInfo();
+    EXPECT_THROW(info.requireNarHash(), Unsupported);
+    EXPECT_THROW(info.fingerprint(store), Unsupported);
+    EXPECT_THROW(info.toJSON(&store, true, PathInfoJsonFormat::V1), Unsupported);
+    EXPECT_THROW(info.toJSON(nullptr, true, PathInfoJsonFormat::V2), Unsupported);
+    EXPECT_THROW(NarInfo(info).to_string(store), Unsupported);
+}
+
+TEST_F(GitSourcePathInfoTest, workerProtocolRejectsBeforeWritingAnyBytes)
+{
+    auto info = gitInfo();
+    for (uint8_t minor : {16, 38}) {
+        StringSink sink;
+        WorkerProto::WriteConn conn{.to = sink, .version = {.number = {1, minor}}};
+        EXPECT_THROW(WorkerProto::write(store, conn, info), Unsupported);
+        EXPECT_TRUE(sink.s.empty());
+        EXPECT_THROW(WorkerProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(info)), Unsupported);
+        EXPECT_TRUE(sink.s.empty());
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, serveProtocolRejectsEvenVersionsWithoutHashFields)
+{
+    auto info = gitInfo();
+    for (uint8_t minor : {0, 4}) {
+        StringSink sink;
+        ServeProto::WriteConn conn{.to = sink, .version = {.major = 2, .minor = minor}};
+        EXPECT_THROW(ServeProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(info)), Unsupported);
+        EXPECT_TRUE(sink.s.empty());
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, legacyWorkerBytesUnchanged)
+{
+    auto info = narInfo();
+    info.narSize = 100;
+    info.registrationTime = 123;
+    StringSink sink, expected;
+    WorkerProto::WriteConn conn{.to = sink, .version = {.number = {1, 16}}};
+    WorkerProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(info));
+    // Original 1.16 layout: deriver, hash, references, time, size, ultimate,
+    // signatures, CA. The hash is hexadecimal without its algorithm prefix.
+    expected << "" << info.requireNarHash().to_string(HashFormat::Base16, false) << 0 << info.registrationTime
+             << info.narSize << false << 0 << "";
+    EXPECT_EQ(sink.s, expected.s);
+    StringSource source(sink.s);
+    auto decoded = WorkerProto::Serialise<UnkeyedValidPathInfo>::read(store, {.from = source, .version = conn.version});
+    EXPECT_EQ(decoded, static_cast<const UnkeyedValidPathInfo &>(info));
+}
+
+TEST_F(GitSourcePathInfoTest, legacyServeBytesUnchanged)
+{
+    auto info = narInfo();
+    info.narSize = 100;
+    for (uint8_t minor : {0, 4}) {
+        StringSink sink, expected;
+        ServeProto::WriteConn conn{.to = sink, .version = {2, minor}};
+        ServeProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(info));
+        expected << "" << 0 << info.narSize << info.narSize;
+        if (minor >= 4)
+            expected << info.requireNarHash().to_string(HashFormat::Nix32, true) << "" << 0;
+        EXPECT_EQ(sink.s, expected.s);
+    }
+}
+
+TEST_F(GitSourcePathInfoTest, legacyJsonRoundTrip)
+{
+    auto info = narInfo();
+    info.narSize = 100;
+    for (auto format : {PathInfoJsonFormat::V1, PathInfoJsonFormat::V2}) {
+        auto json = info.toJSON(&store, true, format);
+        if (format == PathInfoJsonFormat::V1)
+            EXPECT_EQ(json["narHash"], info.requireNarHash().to_string(HashFormat::SRI, true));
+        else
+            EXPECT_EQ(json["narHash"], nlohmann::json(info.requireNarHash()));
+        auto decoded = UnkeyedValidPathInfo::fromJSON(&store, nlohmann::json::parse(json.dump()));
+        EXPECT_EQ(decoded, static_cast<const UnkeyedValidPathInfo &>(info));
+    }
+}
+
+} // namespace nix

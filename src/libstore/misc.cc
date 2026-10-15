@@ -175,6 +175,7 @@ static asio::awaitable<void> querySubstitutablePathInfosAsync(
                 if (sub->storeDir != store.storeDir && !(info->isContentAddressed(*sub) && info->references.empty()))
                     continue;
 
+                info->requireNarHash(); // Legacy substitution metadata promises a NAR transfer.
                 auto narInfo = std::dynamic_pointer_cast<const NarInfo>(std::shared_ptr<const ValidPathInfo>(info));
                 infos.insert_or_assign(
                     path.first,

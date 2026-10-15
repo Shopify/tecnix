@@ -286,7 +286,7 @@ std::pair<StorePath, Hash> fetchToStore2(
                       fetchToStoreThreadTotals.bytesIngested += info->narSize;
                   }
                   assert(info->references.empty());
-                  auto hash = method == ContentAddressMethod::Raw::NixArchive ? info->narHash : ({
+                  auto hash = method == ContentAddressMethod::Raw::NixArchive ? info->requireNarHash() : ({
                       if (!info->ca || info->ca->method != method)
                           throw Error("path '%s' lacks a CA field", store.printStorePath(storePath));
                       info->ca->hash;

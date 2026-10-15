@@ -541,12 +541,13 @@ StorePath RemoteStore::addToStoreFromDump(
 
 void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    info.requireNarHash();
     auto conn(getConnection());
 
     conn->to << WorkerProto::Op::AddToStoreNar;
     WorkerProto::write(*this, *conn, info.path);
     WorkerProto::write(*this, *conn, info.deriver);
-    conn->to << info.narHash.to_string(HashFormat::Base16, false);
+    conn->to << info.requireNarHash().to_string(HashFormat::Base16, false);
     WorkerProto::write(*this, *conn, info.references);
     conn->to << info.registrationTime << info.narSize << info.ultimate;
     WorkerProto::write(*this, *conn, info.sigs);
@@ -568,6 +569,8 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
 void RemoteStore::addMultipleToStore(
     PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     if (getConnection()->protoVersion.number < WorkerProto::Version::Number{1, 32}) {
         Store::addMultipleToStore(std::move(pathsToCopy), act, repair, checkSigs);
         return;

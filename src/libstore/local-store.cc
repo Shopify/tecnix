@@ -691,7 +691,7 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
 
     auto query = state.stmts->RegisterValidPath.use()
                      .apply(printStorePath(info.path))
-                     .apply(info.narHash.to_string(HashFormat::Base16, true))
+                     .apply(info.databaseHash())
                      .apply(info.registrationTime == 0 ? time(nullptr) : info.registrationTime)
                      .apply(info.deriver ? printStorePath(*info.deriver) : "", (bool) info.deriver)
                      .apply(info.narSize, info.narSize != 0)
@@ -753,14 +753,8 @@ std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & s
 
     auto id = useQueryPathInfo.getInt(0);
 
-    auto narHash = Hash::dummy;
-    try {
-        narHash = Hash::parseAnyPrefixed(useQueryPathInfo.getStr(1));
-    } catch (BadHash & e) {
-        throw Error("invalid-path entry for '%s': %s", printStorePath(path), e.what());
-    }
-
-    auto info = std::make_shared<ValidPathInfo>(path, UnkeyedValidPathInfo(*this, narHash));
+    auto encodedHash = useQueryPathInfo.getStr(1);
+    auto info = std::make_shared<ValidPathInfo>(path, UnkeyedValidPathInfo(*this, std::nullopt));
 
     info->id = id;
 
@@ -795,6 +789,17 @@ std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & s
             info->provenance = Provenance::from_json_str(prov);
     }
 
+    try {
+        info->setDatabaseHash(encodedHash);
+        if (!info->narHash) {
+            if (!useQueryPathInfo.isNull(4))
+                throw Error("Git-only source row must have NULL narSize");
+            info->validateGitSource(*this);
+        }
+    } catch (Error & e) {
+        e.addTrace({}, "while reading ValidPaths entry for '%s'", printStorePath(path));
+        throw;
+    }
     return info;
 }
 
@@ -803,7 +808,7 @@ void LocalStore::updatePathInfo(State & state, const ValidPathInfo & info)
 {
     state.stmts->UpdatePathInfo.use()
         .apply(info.narSize, info.narSize != 0)
-        .apply(info.narHash.to_string(HashFormat::Base16, true))
+        .apply(info.databaseHash())
         .apply(info.ultimate ? 1 : 0, info.ultimate)
         .apply(concatStringsSep(" ", Signature::toStrings(info.sigs)), !info.sigs.empty())
         .apply(renderContentAddress(info.ca), (bool) info.ca)
@@ -939,10 +944,15 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         StorePathSet paths;
 
         for (auto & [_, i] : infos) {
-            assert(i.narHash.algo == HashAlgorithm::SHA256);
-            if (isValidPath_(*state, i.path))
-                updatePathInfo(*state, i);
+            if (i.narHash)
+                assert(i.narHash->algo == HashAlgorithm::SHA256);
             else
+                i.validateGitSource(*this);
+            if (isValidPath_(*state, i.path)) {
+                if (!i.narHash && queryPathInfoInternal(*state, i.path)->narHash)
+                    throw Error("refusing to discard existing NAR metadata for '%s'", printStorePath(i.path));
+                updatePathInfo(*state, i);
+            } else
                 addValidPath(*state, i);
             paths.insert(i.path);
         }
@@ -1029,6 +1039,7 @@ static bool existsAndIsOwnedBySelf(const std::filesystem::path & path)
 
 void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair)
 {
+    info.requireNarHash();
     const LocalSettings & localSettings = config->getLocalSettings();
 
     auto realPath = toRealPath(info.path);
@@ -1061,7 +1072,7 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
         throw Error(
             "hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
             printStorePath(info.path),
-            info.narHash.to_string(HashFormat::SRI, true),
+            info.requireNarHash().to_string(HashFormat::SRI, true),
             hashResult.hash.to_string(HashFormat::SRI, true));
 
     if (info.ca) {
@@ -1112,6 +1123,7 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
 
 void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    info.requireNarHash();
     if (checkSigs && pathInfoIsUntrusted(info))
         throw Error("cannot add path '%s' because it lacks a signature by a trusted key", printStorePath(info.path));
 
@@ -1148,6 +1160,8 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
 void LocalStore::addMultipleToStore(
     PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     /* Atomic because it's decremented from the worker threads below
        (when a download is skipped). */
     std::atomic<uint64_t> bytesExpected{0};
@@ -1554,7 +1568,7 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                 /* Check the content hash (optionally - slow). */
                 printMsg(lvlTalkative, "checking contents of '%s'", printStorePath(i));
 
-                auto hashSink = HashSink(info->narHash.algo);
+                auto hashSink = HashSink(info->requireNarHash().algo);
 
                 dumpPath(toRealPath(i), hashSink);
                 auto current = hashSink.finish();
@@ -1563,7 +1577,7 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                     printError(
                         "path '%s' was modified! expected hash '%s', got '%s'",
                         printStorePath(i),
-                        info->narHash.to_string(HashFormat::Nix32, true),
+                        info->requireNarHash().to_string(HashFormat::Nix32, true),
                         current.hash.to_string(HashFormat::Nix32, true));
                     if (repair)
                         repairPath(i);

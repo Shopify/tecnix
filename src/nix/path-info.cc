@@ -23,7 +23,9 @@ static uint64_t getStoreObjectsTotalSize(Store & store, const StorePathSet & clo
 {
     uint64_t totalNarSize = 0;
     for (auto & p : closure) {
-        totalNarSize += store.queryPathInfo(p)->narSize;
+        auto info = store.queryPathInfo(p);
+        info->requireNarHash();
+        totalNarSize += info->narSize;
     }
     return totalNarSize;
 }
@@ -210,8 +212,10 @@ struct CmdPathInfo : StorePathsCommand, MixJSON
                 if (showSize || showClosureSize || showSigs)
                     str << std::string(std::max(0, (int) pathLen - (int) storePathS.size()), ' ');
 
-                if (showSize)
+                if (showSize) {
+                    info->requireNarHash();
                     printSize(str, info->narSize);
+                }
 
                 if (showClosureSize) {
                     StorePathSet closure;

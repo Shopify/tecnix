@@ -459,10 +459,12 @@ static void opQuery(Strings opFlags, Strings opArgs)
             for (auto & j : maybeUseOutputs(store->followLinksToStorePath(i), useOutput, forceRealise)) {
                 auto info = store->queryPathInfo(j);
                 if (query == qHash) {
-                    assert(info->narHash.algo == HashAlgorithm::SHA256);
-                    cout << fmt("%s\n", info->narHash.to_string(HashFormat::Nix32, true));
-                } else if (query == qSize)
+                    assert(info->requireNarHash().algo == HashAlgorithm::SHA256);
+                    cout << fmt("%s\n", info->requireNarHash().to_string(HashFormat::Nix32, true));
+                } else if (query == qSize) {
+                    info->requireNarHash();
                     cout << fmt("%d\n", info->narSize);
+                }
             }
         }
         break;
@@ -838,14 +840,14 @@ static void opVerifyPath(Strings opFlags, Strings opArgs)
         auto path = store->followLinksToStorePath(i);
         printMsg(lvlTalkative, "checking path '%s'...", store->printStorePath(path));
         auto info = store->queryPathInfo(path);
-        HashSink sink(info->narHash.algo);
+        HashSink sink(info->requireNarHash().algo);
         store->narFromPath(path, sink);
         auto current = sink.finish();
         if (current.hash != info->narHash) {
             printError(
                 "path '%s' was modified! expected hash '%s', got '%s'",
                 store->printStorePath(path),
-                info->narHash.to_string(HashFormat::Nix32, true),
+                info->requireNarHash().to_string(HashFormat::Nix32, true),
                 current.hash.to_string(HashFormat::Nix32, true));
             status = 1;
         }
@@ -970,6 +972,7 @@ static void opServe(Strings opFlags, Strings opArgs)
             for (auto & i : paths) {
                 try {
                     auto info = store->queryPathInfo(i);
+                    info->requireNarHash();
                     out << store->printStorePath(info->path);
                     ServeProto::write(*store, wconn, static_cast<const UnkeyedValidPathInfo &>(*info));
                 } catch (InvalidPath &) {

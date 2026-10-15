@@ -152,6 +152,8 @@ StorePath Store::addToStore(
 
 void Store::addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     std::atomic<size_t> nrDone{0};
     std::atomic<size_t> nrFailed{0};
     std::atomic<uint64_t> nrRunning{0};
@@ -318,6 +320,7 @@ ValidPathInfo Store::addToStoreSlow(
 
 void Store::narFromPath(const StorePath & path, Sink & sink)
 {
+    queryPathInfo(path)->requireNarHash();
     auto accessor = requireStoreObjectAccessor(path);
     SourcePath sourcePath{accessor};
     dumpPath(sourcePath, sink, FileSerialisationMethod::NixArchive);
@@ -786,7 +789,7 @@ std::string Store::makeValidityRegistration(const StorePathSet & paths, bool sho
         auto info = queryPathInfo(i);
 
         if (showHash) {
-            s += info->narHash.to_string(HashFormat::Base16, false) + "\n";
+            s += info->requireNarHash().to_string(HashFormat::Base16, false) + "\n";
             s += fmt("%1%\n", info->narSize);
         }
 
@@ -908,6 +911,7 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
     PushActivity pact(act.id);
 
     auto srcInfo = srcStore.queryPathInfo(storePath);
+    srcInfo->requireNarHash(); // Git-only sources need descriptor transport, not a NAR copy.
     auto info = std::make_shared<ValidPathInfo>(*srcInfo);
 
     uint64_t total = 0;
@@ -1039,6 +1043,7 @@ std::map<StorePath, StorePath> copyPaths(
 
     for (auto & missingPath : sortedMissing) {
         auto info = srcStore.queryPathInfo(missingPath);
+        info->requireNarHash();
 
         auto storePathForDst = computeStorePathForDst(*info);
         pathsMap.insert_or_assign(missingPath, storePathForDst);

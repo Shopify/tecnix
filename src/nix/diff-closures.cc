@@ -80,8 +80,11 @@ void printClosureDiff(
         auto totalSize = [&](const std::map<std::string, std::map<StorePath, Info>> & versions) {
             uint64_t sum = 0;
             for (auto & [_, paths] : versions)
-                for (auto & [path, _] : paths)
-                    sum += store->queryPathInfo(path)->narSize;
+                for (auto & [path, _] : paths) {
+                    auto info = store->queryPathInfo(path);
+                    info->requireNarHash();
+                    sum += info->narSize;
+                }
             return sum;
         };
 

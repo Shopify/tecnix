@@ -395,6 +395,7 @@ static void performOp(
                     source, name, dumpMethod, contentAddressMethod, hashAlgo, refs, repair, provenance);
                 return store->queryPathInfo(path);
             }();
+            pathInfo->requireNarHash();
             logger->stopWork();
 
             WorkerProto::Serialise<ValidPathInfo>::write(*store, wconn, *pathInfo);
@@ -812,6 +813,7 @@ static void performOp(
         logger->startWork();
         try {
             info = store->queryPathInfo(path);
+            info->requireNarHash(); // Fail in the work/error frame, before a success response.
         } catch (InvalidPath &) {
         }
         logger->stopWork();
@@ -837,8 +839,10 @@ static void performOp(
                     co_await store->queryPathInfos(
                         paths, [&](std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> results) {
                             for (auto & [path, info] : results)
-                                if (info)
+                                if (info) {
+                                    info->requireNarHash();
                                     infos.push_back(*info);
+                                }
                         });
                 },
                 [&](std::exception_ptr e) { ex = e; });
@@ -887,6 +891,7 @@ static void performOp(
     case WorkerProto::Op::NarFromPath: {
         auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
         logger->startWork();
+        store->queryPathInfo(path)->requireNarHash();
         logger->stopWork();
         store->narFromPath(path, conn.to);
         break;

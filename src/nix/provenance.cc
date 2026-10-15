@@ -336,8 +336,8 @@ struct CmdProvenanceVerify : StorePathsCommand
                 logger->cout(
                     "❌ " ANSI_RED "NAR hash mismatch in origin store '%s': should be '%s' but is '%s'" ANSI_NORMAL,
                     copied->from,
-                    localInfo->narHash.to_string(HashFormat::SRI, true),
-                    fromInfo->narHash.to_string(HashFormat::SRI, true));
+                    localInfo->requireNarHash().to_string(HashFormat::SRI, true),
+                    fromInfo->requireNarHash().to_string(HashFormat::SRI, true));
                 success = false;
             } else
                 logger->cout("✅ verified NAR hash in origin store '%s'", copied->from);

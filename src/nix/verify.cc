@@ -97,7 +97,7 @@ struct CmdVerify : StorePathsCommand
 
                 if (!noContents) {
 
-                    auto hashSink = HashSink(info->narHash.algo);
+                    auto hashSink = HashSink(info->requireNarHash().algo);
 
                     store->narFromPath(info->path, hashSink);
 
@@ -109,7 +109,7 @@ struct CmdVerify : StorePathsCommand
                         printError(
                             "path '%s' was modified! expected hash '%s', got '%s'",
                             store->printStorePath(info->path),
-                            info->narHash.to_string(HashFormat::Nix32, true),
+                            info->requireNarHash().to_string(HashFormat::Nix32, true),
                             hash.hash.to_string(HashFormat::Nix32, true));
                     }
                 }

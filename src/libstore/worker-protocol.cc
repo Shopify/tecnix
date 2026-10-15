@@ -338,6 +338,7 @@ ValidPathInfo WorkerProto::Serialise<ValidPathInfo>::read(const StoreDirConfig &
 void WorkerProto::Serialise<ValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const ValidPathInfo & pathInfo)
 {
+    pathInfo.requireNarHash(); // Reject before emitting any part of a legacy record.
     WorkerProto::write(store, conn, pathInfo.path);
     WorkerProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(pathInfo));
 }
@@ -363,8 +364,9 @@ UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const St
 void WorkerProto::Serialise<UnkeyedValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const UnkeyedValidPathInfo & pathInfo)
 {
+    const auto & narHash = pathInfo.requireNarHash();
     WorkerProto::write(store, conn, pathInfo.deriver);
-    conn.to << pathInfo.narHash.to_string(HashFormat::Base16, false);
+    conn.to << narHash.to_string(HashFormat::Base16, false);
     WorkerProto::write(store, conn, pathInfo.references);
     conn.to << pathInfo.registrationTime << pathInfo.narSize;
     if (conn.version >= WorkerProto::Version{.number = {1, 16}}) {

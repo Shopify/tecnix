@@ -21,9 +21,68 @@ PathInfoJsonFormat parsePathInfoJsonFormat(uint64_t version)
     }
 }
 
-UnkeyedValidPathInfo::UnkeyedValidPathInfo(const StoreDirConfig & store, Hash narHash)
+UnkeyedValidPathInfo::UnkeyedValidPathInfo(const StoreDirConfig & store, std::optional<Hash> narHash)
     : UnkeyedValidPathInfo{store.storeDir, narHash}
 {
+}
+
+const Hash & UnkeyedValidPathInfo::requireNarHash() const
+{
+    if (!narHash)
+        throw Unsupported("NAR metadata is unavailable for this Git-only source");
+    return *narHash;
+}
+
+const Hash & UnkeyedValidPathInfo::requireGitSourceHash() const
+{
+    if (narHash || !ca || ca->method != ContentAddressMethod::Raw::Git)
+        throw Error("Git-only source metadata requires a Git content address and no NAR hash");
+    if (ca->hash.algo != HashAlgorithm::SHA1 && ca->hash.algo != HashAlgorithm::SHA256)
+        throw Error("Git-only source metadata requires a SHA-1 or SHA-256 object ID");
+    if (narSize || deriver || ultimate || !references.empty() || !sigs.empty())
+        throw Error(
+            "Git-only source metadata cannot contain a NAR size, deriver, references, ultimate flag or NAR signatures");
+    return ca->hash;
+}
+
+std::string UnkeyedValidPathInfo::databaseHash() const
+{
+    if (narHash)
+        return narHash->to_string(HashFormat::Base16, true);
+    return "git:" + requireGitSourceHash().to_string(HashFormat::Base16, true);
+}
+
+void UnkeyedValidPathInfo::setDatabaseHash(std::string_view encoded)
+{
+    if (!encoded.starts_with("git:")) {
+        narHash = Hash::parseAnyPrefixed(encoded);
+        return;
+    }
+
+    auto oid = Hash::parseAnyPrefixed(encoded.substr(4));
+    if (encoded != "git:" + oid.to_string(HashFormat::Base16, true))
+        throw Error("non-canonical Git source hash descriptor '%s'", encoded);
+    auto candidate = *this;
+    candidate.narHash.reset();
+    if (oid != candidate.requireGitSourceHash())
+        throw Error("Git source hash descriptor does not match its content address");
+    narHash.reset();
+}
+
+ValidPathInfo ValidPathInfo::makeGitSource(const StoreDirConfig & store, std::string_view name, const Hash & oid)
+{
+    auto ca = ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, oid, {});
+    ValidPathInfo info{store.makeFixedOutputPathFromCA(name, ca), UnkeyedValidPathInfo{store, std::nullopt}};
+    info.ca = ContentAddress{.method = ContentAddressMethod::Raw::Git, .hash = oid};
+    info.validateGitSource(store);
+    return info;
+}
+
+void ValidPathInfo::validateGitSource(const StoreDirConfig & store) const
+{
+    requireGitSourceHash();
+    if (path.isDerivation() || storeDir != store.storeDir || !isContentAddressed(store))
+        throw Error("Git-only source metadata does not match store path '%s'", store.printStorePath(path));
 }
 
 GENERATE_CMP_EXT(
@@ -43,6 +102,7 @@ GENERATE_CMP_EXT(
 
 std::string ValidPathInfo::fingerprint(const StoreDirConfig & store) const
 {
+    const auto & narHash = requireNarHash();
     if (narSize == 0)
         throw Error(
             "cannot calculate fingerprint of path '%s' because its size is not known", store.printStorePath(path));
@@ -172,6 +232,9 @@ nlohmann::json
 UnkeyedValidPathInfo::toJSON(const StoreDirConfig * store, bool includeImpureInfo, PathInfoJsonFormat format) const
 {
     using nlohmann::json;
+    // Existing JSON formats promise a NAR hash. Do not silently change their
+    // contract or encode a Git descriptor as one; a new format can follow.
+    const auto & narHash = requireNarHash();
 
     if (format == PathInfoJsonFormat::V1)
         assert(store);

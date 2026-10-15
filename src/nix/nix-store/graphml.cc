@@ -27,6 +27,7 @@ static std::string makeEdge(std::string_view src, std::string_view dst)
 
 static std::string makeNode(const ValidPathInfo & info)
 {
+    info.requireNarHash();
     return fmt(
         "  <node id=\"%1%\">\n"
         "    <data key=\"narSize\">%2%</data>\n"
