@@ -1,4 +1,8 @@
 #include "nix/fetchers/filtering-source-accessor.hh"
+#include "nix/fetchers/fetch-to-store.hh"
+#include "nix/fetchers/fetch-settings.hh"
+#include "nix/store/globals.hh"
+#include "nix/store/store-open.hh"
 #include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/memory-source-accessor.hh"
 #include "nix/util/mounted-source-accessor.hh"
@@ -32,6 +36,11 @@ struct IdentityAccessor : MemorySourceAccessor
         if (!maybeLstat(path))
             throw FileNotFound("missing test path '%s'", path);
         return object;
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath &) override
+    {
+        throw Error("unexpected fingerprint lookup during Git source import");
     }
 
     // Identity forwarding must not fall back to reading/hashing the content.
@@ -143,6 +152,90 @@ TEST(GitSourceAccessor, allowlists_require_a_complete_subtree_grant)
     filtered->allowPrefix(CanonPath("dir"));
     EXPECT_EQ(filtered->getGitObject(CanonPath("dir")), source->object);
     EXPECT_EQ(source->lookups, 2);
+}
+
+class GitSourceImportTest : public ::testing::Test
+{
+protected:
+    std::set<ExperimentalFeature> previousFeatures;
+    fetchers::Settings settings;
+    ref<Store> store = openStore("dummy://");
+
+public:
+    static void SetUpTestSuite()
+    {
+        initLibStore(false);
+    }
+
+    void SetUp() override
+    {
+        previousFeatures = experimentalFeatureSettings.experimentalFeatures.get();
+        auto enabled = previousFeatures;
+        enabled.insert(Xp::GitHashing);
+        experimentalFeatureSettings.experimentalFeatures = enabled;
+        settings.gitSourceImports = true;
+    }
+
+    void TearDown() override
+    {
+        experimentalFeatureSettings.experimentalFeatures = previousFeatures;
+    }
+};
+
+TEST_F(GitSourceImportTest, dryRun_uses_only_the_object_id_and_name)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto expected = store->makeFixedOutputPathFromCA(
+        "input", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->object.oid, {}));
+    for (int i = 0; i < 2; ++i)
+        EXPECT_EQ(fetchToStore(settings, *store, {source, CanonPath("dir")}, FetchMode::DryRun, "input"), expected);
+    // No source-to-NAR cache or fingerprint path; identity is consulted on
+    // every call so dirty checks and dependency recording cannot be skipped.
+    EXPECT_EQ(source->lookups, 2);
+    EXPECT_NE(fetchToStore(settings, *store, {source, CanonPath("dir")}, FetchMode::DryRun, "other"), expected);
+}
+
+TEST_F(GitSourceImportTest, copy_requires_the_dedicated_store_operation)
+{
+    auto source = make_ref<IdentityAccessor>();
+    try {
+        fetchToStore(settings, *store, {source, CanonPath("dir")}, FetchMode::Copy);
+        FAIL() << "dummy store accepted a Git source";
+    } catch (Unsupported & e) {
+        EXPECT_NE(e.msg().find("addGitSource"), std::string::npos);
+    }
+}
+
+TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_fail_before_lookup)
+{
+    auto source = make_ref<IdentityAccessor>();
+    SourcePath path{source, CanonPath("dir")};
+    bool filtered = false;
+    PathFilter filter = [&](const std::string &) {
+        filtered = true;
+        return true;
+    };
+    EXPECT_THROW(
+        fetchToStore(
+            settings, *store, path, FetchMode::DryRun, "source", ContentAddressMethod::Raw::NixArchive, &filter),
+        Error);
+    EXPECT_THROW(
+        fetchToStore(settings, *store, path, FetchMode::DryRun, "source", ContentAddressMethod::Raw::Flat), Error);
+    EXPECT_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun), Error);
+    EXPECT_EQ(source->lookups, 0);
+    EXPECT_FALSE(filtered);
+}
+
+TEST_F(GitSourceImportTest, legacy_hash_cache_cannot_bypass_git_identity)
+{
+    auto memory = make_ref<MemorySourceAccessor>();
+    memory->addFile(CanonPath("file"), "contents");
+    SourcePath path{memory, CanonPath("file")};
+    settings.gitSourceImports = false;
+    EXPECT_NO_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun));
+    settings.gitSourceImports = true;
+    EXPECT_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun), Error);
+    EXPECT_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun), Error);
 }
 
 } // namespace nix

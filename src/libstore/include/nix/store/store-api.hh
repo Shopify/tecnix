@@ -616,6 +616,17 @@ public:
         RepairFlag repair = NoRepair);
 
     /**
+     * Materialize a raw Git source through the store's trusted materializer.
+     * Implementations must not fall back to NAR ingestion or native copying.
+     * The executable is store/daemon configuration, never a client argument.
+     * Stores without Git source support fail explicitly.
+     */
+    virtual StorePath addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair)
+    {
+        unsupported("addGitSource");
+    }
+
+    /**
      * Copy the contents of a path to the store and register the
      * validity the resulting path, using a constant amount of
      * memory.

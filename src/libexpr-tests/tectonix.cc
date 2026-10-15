@@ -2,8 +2,10 @@
 #include <gmock/gmock.h>
 
 #include "nix/expr/tests/libexpr.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-settings.hh"
+#include "nix/expr/eval-cache.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
 #include "nix/fetchers/git-utils.hh"
 #include "nix/store/globals.hh"
@@ -149,9 +151,11 @@ public:
             const std::filesystem::path & repoPath,
             const std::string & commitSha,
             bool withCheckout = false,
-            const std::filesystem::path & worldtreeMount = {})
+            const std::filesystem::path & worldtreeMount = {},
+            bool gitSources = false)
             : store(openStore("dummy://"))
         {
+            fetchSettings.gitSourceImports = gitSources;
             evalSettings.nixPath = {};
             evalSettings.tectonixGitDir = (repoPath / ".git").string();
             evalSettings.tectonixGitSha = commitSha;
@@ -167,10 +171,10 @@ public:
             state = std::make_unique<EvalState>(LookupPath{}, store, fetchSettings, evalSettings, nullptr);
         }
 
-        Value eval(const std::string & input)
+        Value eval(const std::string & input, std::optional<SourcePath> base = std::nullopt)
         {
             Value v;
-            Expr * e = state->parseExprFromString(input, state->rootPath(CanonPath::root));
+            Expr * e = state->parseExprFromString(input, base.value_or(state->rootPath(CanonPath::root)));
             state->eval(e, v);
             state->forceValue(v, noPos);
             return v;
@@ -242,6 +246,182 @@ TEST_F(TectonixTest, gitObjectSource_rejects_dirty_paths_and_ancestors)
     // This first slice adds an explicit identity query, not a global change
     // to existing dirty-read semantics. The opt-in evaluator guard follows.
     EXPECT_EQ(accessor->readFile(CanonPath("areas/tools/dev/zone.nix")), "{ changed = true; }");
+}
+
+class TectonixGitSourceTest : public TectonixTest
+{
+    std::set<ExperimentalFeature> previousFeatures;
+
+public:
+    void SetUp() override
+    {
+        TectonixTest::SetUp();
+        previousFeatures = experimentalFeatureSettings.experimentalFeatures.get();
+        auto enabled = previousFeatures;
+        enabled.insert(Xp::GitHashing);
+        experimentalFeatureSettings.experimentalFeatures = enabled;
+    }
+
+    void TearDown() override
+    {
+        experimentalFeatureSettings.experimentalFeatures = previousFeatures;
+        TectonixTest::TearDown();
+    }
+
+    std::unique_ptr<TectonixEvalContext> gitContext()
+    {
+        return std::make_unique<TectonixEvalContext>(repoPath, commitSha, true, std::filesystem::path{}, true);
+    }
+};
+
+TEST_F(TectonixGitSourceTest, literals_and_builtins_path_use_git_addresses)
+{
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev/zone.nix"));
+    ASSERT_TRUE(source);
+    auto expected = ctx->store->printStorePath(ctx->store->makeFixedOutputPathFromCA(
+        "zone.nix", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {})));
+    EXPECT_EQ(ctx->eval("\"${./zone.nix}\"", base).string_view(), expected);
+    EXPECT_EQ(ctx->eval("builtins.path { path = ./zone.nix; }", base).string_view(), expected);
+    EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ }");
+    auto dirSource = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
+    ASSERT_TRUE(dirSource);
+    auto dirExpected = ctx->store->printStorePath(ctx->store->makeFixedOutputPathFromCA(
+        "dev", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, dirSource->oid, {})));
+    EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), dirExpected);
+}
+
+TEST_F(TectonixGitSourceTest, dirty_reads_stats_and_imports_fail)
+{
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    for (auto expr : {
+             "builtins.readFile ./zone.nix",
+             "builtins.pathExists ./zone.nix",
+             "builtins.readDir ./.",
+             "\"${./zone.nix}\"",
+             "\"${./.}\"",
+         }) {
+        try {
+            ctx->eval(expr, base);
+            FAIL() << "accepted dirty read: " << expr;
+        } catch (Error & e) {
+            EXPECT_THAT(e.msg(), testing::HasSubstr("TODO: snapshot dirty sources into Git"));
+        }
+    }
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    EXPECT_THROW(accessor->getFingerprint(CanonPath("areas/tools/dev")), Error);
+    EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
+}
+
+TEST_F(TectonixGitSourceTest, canonical_checkout_alias_cannot_bypass_dirty_reads)
+{
+    auto aliasDir = createTempDir();
+    AutoDelete deleteAlias(aliasDir, true);
+    auto alias = aliasDir / "checkout";
+    std::filesystem::create_directory_symlink(repoPath, alias);
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    auto ctx = std::make_unique<TectonixEvalContext>(alias, commitSha, true, std::filesystem::path{}, true);
+    auto physical = std::filesystem::canonical(repoPath) / "areas/tools/dev";
+    auto base = ctx->state->rootPath(physical.string());
+    EXPECT_THROW(ctx->eval("builtins.readFile ./zone.nix", base), Error);
+    EXPECT_THROW(ctx->eval("\"${./zone.nix}\"", base), Error);
+    EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
+}
+
+TEST_F(TectonixGitSourceTest, newly_added_directories_do_not_fall_back_to_the_disk_overlay)
+{
+    createDir("areas/tools/dev/new");
+    writeFile("areas/tools/dev/new/file", "untracked");
+    auto ctx = gitContext();
+    EXPECT_THROW(getTecnixRepoAccessor(*ctx->state)->maybeLstat(CanonPath("areas/tools/dev/new")), Error);
+}
+
+TEST_F(TectonixGitSourceTest, filters_and_expected_hashes_fail_even_after_a_warm_import)
+{
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    EXPECT_NO_THROW(ctx->eval("\"${./zone.nix}\"", base));
+    for (auto expr : {
+             "builtins.filterSource (p: t: true) ./.",
+             "builtins.path { path = ./.; filter = p: t: true; }",
+             "builtins.path { path = ./zone.nix; recursive = false; }",
+             "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }",
+         })
+        EXPECT_THROW(ctx->eval(expr, base), Error);
+}
+
+TEST_F(TectonixGitSourceTest, dirty_legacy_zone_and_manifest_cannot_bypass_guards)
+{
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    writeFile(".meta/manifest.json", "{}");
+    auto ctx = gitContext();
+    EXPECT_THROW(getManifestContent(*ctx->state), Error);
+    EXPECT_THROW(getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev"), Error);
+}
+
+TEST_F(TectonixGitSourceTest, lazy_zone_devirtualization_uses_the_shared_git_dispatch)
+{
+    auto ctx = gitContext();
+    ctx->evalSettings.lazyTrees = true;
+    auto mounted = getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev");
+    auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
+    ASSERT_TRUE(source);
+    auto expected = ctx->store->makeFixedOutputPathFromCA(
+        mounted.name(), ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {}));
+    EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
+    EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
+    ctx->readOnlyMode = false;
+    EXPECT_THROW(ctx->state->devirtualize(mounted), Unsupported);
+}
+
+TEST_F(TectonixGitSourceTest, copy_mode_does_not_fall_back_to_native_import)
+{
+    auto ctx = gitContext();
+    ctx->readOnlyMode = false;
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    try {
+        ctx->eval("\"${./zone.nix}\"", base);
+        FAIL() << "dummy store materialized a source";
+    } catch (Unsupported & e) {
+        EXPECT_THAT(e.msg(), testing::HasSubstr("addGitSource"));
+    }
+}
+
+TEST_F(TectonixGitSourceTest, ordinary_attribute_caches_do_not_persist_git_mode_results)
+{
+    auto ctx = gitContext();
+    auto fingerprint = hashString(HashAlgorithm::SHA256, repoPath.string());
+    unsigned int loads = 0;
+    for (int i = 0; i < 2; ++i) {
+        auto cache = std::make_shared<eval_cache::EvalCache>(std::cref(fingerprint), *ctx->state, [&]() {
+            loads++;
+            auto value = ctx->state->allocValue();
+            value->mkString("result", ctx->state->mem);
+            return value;
+        });
+        EXPECT_EQ(cache->getRoot()->getString(), "result");
+    }
+    EXPECT_EQ(loads, 2);
+}
+
+TEST_F(TectonixGitSourceTest, external_fetchers_fail_before_fetching)
+{
+    auto ctx = gitContext();
+    for (auto expr : {
+             "builtins.fetchurl \"https://example.invalid/file\"",
+             "builtins.fetchTarball \"https://example.invalid/archive\"",
+             "builtins.fetchGit \"https://example.invalid/repo\"",
+         }) {
+        try {
+            ctx->eval(expr);
+            FAIL() << "accepted an external fetch";
+        } catch (Error & e) {
+            EXPECT_THAT(e.msg(), testing::HasSubstr("git-source-imports"));
+        }
+    }
 }
 
 TEST_F(TectonixTest, manifest_returns_path_to_metadata_mapping)

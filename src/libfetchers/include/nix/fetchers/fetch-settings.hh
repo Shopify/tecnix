@@ -80,6 +80,20 @@ struct Settings : public Config
           value.
           )"};
 
+    Setting<bool> gitSourceImports{
+        this,
+        false,
+        "git-source-imports",
+        R"(
+          Address source paths by existing raw Git tree/blob IDs instead of NAR
+          hashes. Requires the `git-hashing` experimental feature. Dirty sources,
+          filtering and NAR-hash requests fail rather than falling back to copying.
+
+          Materialization requires a store with `addGitSource` support and a
+          trusted daemon-configured materializer; clients cannot supply a helper.
+          Currently only read-only source path calculation is implemented.
+        )"};
+
     Setting<bool> allowDirty{this, true, "allow-dirty", "Whether to allow dirty Git/Mercurial trees."};
 
     Setting<bool> warnDirty{this, true, "warn-dirty", "Whether to warn about dirty Git/Mercurial trees."};

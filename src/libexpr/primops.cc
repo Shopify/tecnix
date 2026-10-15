@@ -1,4 +1,5 @@
 #include "nix/store/derivations.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval.hh"
@@ -2930,6 +2931,23 @@ static void addPath(
     const NixStringContext & context)
 {
     try {
+        if (state.fetchSettings.gitSourceImports) {
+            // Before expected-hash cache hits, context realization, or even
+            // constructing a filter callback. Unsupported inputs never copy.
+            if (filterFun)
+                throw Error("Git source imports do not support path filtering at '%s'", path);
+            if (expectedHash || method != ContentAddressMethod::Raw::NixArchive)
+                throw Error("Git source imports do not support 'sha256' or 'recursive = false' in builtins.path");
+            auto dstPath = fetchToStore(
+                state.fetchSettings,
+                *state.store,
+                path.resolveSymlinks(SymlinkResolution::Ancestors),
+                state.settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
+                name);
+            state.allowAndSetStorePathString(dstPath, v);
+            return;
+        }
+
         StorePathSet refs;
 
         if (path.accessor == state.rootFS && state.store->isInStore(path.path.abs()) && !context.empty()) {

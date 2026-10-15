@@ -23,6 +23,11 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state);
  * read records nothing: callers record the part of the manifest they observe.
  */
 const nlohmann::json & getTecnixManifestJson(EvalState & state);
+/** `.meta/manifest.json`'s bytes from the Tecnix repo accessor, recording nothing. */
+std::string readTecnixManifestUnrecorded(EvalState & state);
+
+/** Route physical checkout paths through the pinned, dirty-checked Git accessor. */
+ref<SourceAccessor> makeGitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next);
 
 /** Resolve a checkout's HEAD to a commit SHA (throws if it has none). */
 std::string resolveCheckoutHeadRev(const std::string & checkoutPath);

@@ -1,4 +1,5 @@
 #include "nix/expr/primops.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/store/store-api.hh"
@@ -10,6 +11,8 @@ namespace nix {
 
 static void prim_fetchMercurial(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
+    if (state.fetchSettings.gitSourceImports)
+        throw Error("fetchMercurial is unsupported with git-source-imports; use the configured Git snapshot");
     std::string url;
     std::optional<Hash> rev;
     std::optional<std::string> ref;

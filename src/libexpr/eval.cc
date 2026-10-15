@@ -1,4 +1,5 @@
 #include "nix/expr/eval.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "tecnix/eval-data.hh"
 #include "nix/expr/eval-error.hh"
 #include "nix/expr/eval-settings.hh"
@@ -30,6 +31,7 @@
 #include "nix/store/async-path-writer.hh"
 #include "nix/expr/parallel-eval.hh"
 #include "nix/expr/ingestion-stats.hh"
+#include "nix/expr/tecnix/source-accessors.hh"
 
 #include "parser-tab.hh"
 
@@ -302,6 +304,9 @@ EvalState::EvalState(
                             ? storeFS.cast<SourceAccessor>()
                             : makeUnionSourceAccessor({getFSSourceAccessor(), storeFS}, storeFS.cast<SourceAccessor>());
 
+        if (fetchSettings.gitSourceImports)
+            accessor = makeGitSourceRootAccessor(*this, accessor);
+
         /* Apply access control if needed. */
         if (settings.restrictEval || settings.pureEval)
             accessor = AllowListSourceAccessor::create(
@@ -348,6 +353,9 @@ EvalState::EvalState(
     , attrSelects(make_ref<decltype(attrSelects)::element_type>())
     , executor{make_ref<Executor>(settings)}
 {
+    if (fetchSettings.gitSourceImports)
+        experimentalFeatureSettings.require(Xp::GitHashing);
+
     corepkgsFS->setPathDisplay("<nix", ">");
     internalFS->setPathDisplay("«nix-internal»", "");
 

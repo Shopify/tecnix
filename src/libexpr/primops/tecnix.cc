@@ -6,7 +6,9 @@
  * the persistent cache (tecnix/eval-cache.cc).
  */
 
+#include "tecnix/eval-data.hh"
 #include "nix/expr/eval-inline.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/expr/parallel-eval.hh"
 #include "nix/util/terminal.hh"
@@ -464,6 +466,10 @@ static TecnixArgs parseTecnixArgs(EvalState & state, const PosIdx pos, Value ** 
     parseTecnixRepoArgs(state, pos, attrs, result);
     result.resolverArgs = resolverArgs;
     result.argsKey = std::move(argsKey);
+    // This prefix cannot be the start of canonical JSON. Keep Git-addressed
+    // target/module results disjoint from otherwise identical NAR-mode results.
+    if (state.fetchSettings.gitSourceImports)
+        result.argsKey.insert(0, "git-source-imports-v1:");
     if (withTargets)
         result.targets = parseTecnixTargets(state, pos, attrs);
     return result;

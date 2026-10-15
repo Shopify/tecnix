@@ -1,4 +1,5 @@
 #include "nix/expr/primops.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
@@ -306,7 +307,7 @@ static void prim_unsafeTectonixInternalTree(EvalState & state, const PosIdx pos,
         state.fetchSettings,
         *state.store,
         SourcePath(accessor, CanonPath::root),
-        FetchMode::Copy,
+        state.fetchSettings.gitSourceImports && state.settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
         "world-tree-" + std::string(treeSha).substr(0, 12));
 
     state.allowAndSetStorePathString(storePath, v);

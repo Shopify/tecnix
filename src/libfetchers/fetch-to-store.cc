@@ -147,6 +147,23 @@ StorePath fetchToStore(
     PathFilter * filter,
     RepairFlag repair)
 {
+    if (settings.gitSourceImports) {
+        // Check before fingerprinting or consulting either legacy cache:
+        // fingerprints may hash dirty bytes, and cached NAR identities are
+        // not Git identities. getGitObject records semantic source access.
+        if (filter)
+            throw Error("Git source imports do not support path filtering at '%s'", path);
+        if (method != ContentAddressMethod::Raw::NixArchive && method != ContentAddressMethod::Raw::Git)
+            throw Error("Git source imports do not support flat/text ingestion at '%s'", path);
+        experimentalFeatureSettings.require(Xp::GitHashing);
+        auto source = path.accessor->getGitObject(path.path);
+        if (!source)
+            throw Error("source path '%s' has no raw Git object identity; refusing to hash or copy it", path);
+        if (mode == FetchMode::Copy)
+            return store.addGitSource(name, *source, repair);
+        return store.makeFixedOutputPathFromCA(
+            name, ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {}));
+    }
     return fetchToStore2(settings, store, path, mode, name, method, filter, repair).first;
 }
 
@@ -160,6 +177,12 @@ std::pair<StorePath, Hash> fetchToStore2(
     PathFilter * filter,
     RepairFlag repair)
 {
+    // This API's callers may interpret the returned hash as a NAR hash.
+    // Keep Git source import dispatch in the path-only API above; never
+    // return an object ID in place of a requested NAR hash, even on a hit.
+    if (settings.gitSourceImports)
+        throw Error("NAR/content hash requests are unsupported with git-source-imports for '%s'", path);
+
     // Always call getFingerprint, even when a filter is present or the
     // in-memory srcToStore cache below may hit, so source accessors can
     // record the access: a cache hit absorbs the physical read, and skipping

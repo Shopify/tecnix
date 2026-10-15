@@ -8,6 +8,7 @@
  */
 
 #include "eval-data.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
@@ -19,6 +20,8 @@
 #include "nix/util/hash.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
+#include "nix/util/mounted-source-accessor.hh"
+#include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/strings.hh"
 #include "nix/util/util.hh"
 
@@ -46,6 +49,11 @@
 namespace nix {
 
 static EvalState::TecnixEvalData * tecnixData(EvalState & state)
+{
+    return &state.tecnixEvalData();
+}
+
+static const EvalState::TecnixEvalData * tecnixData(const EvalState & state)
 {
     return &state.tecnixEvalData();
 }
@@ -223,18 +231,21 @@ struct TecnixSourceAccessor : SourceAccessor
     std::optional<GitCleanFingerprints> git;
     std::string repoPrefix;
     DirtyPathSet dirtyFiles, dirtyDirs;
+    bool rejectDirtyReads;
 
     TecnixSourceAccessor(
         ref<SourceAccessor> clean,
         ref<SourceAccessor> disk,
         std::optional<GitCleanFingerprints> git,
         std::string repoPrefix,
-        DirtyPathSet && dirtyFiles)
+        DirtyPathSet && dirtyFiles,
+        bool rejectDirtyReads)
         : clean(std::move(clean))
         , disk(std::move(disk))
         , git(std::move(git))
         , repoPrefix(std::move(repoPrefix))
         , dirtyFiles(std::move(dirtyFiles))
+        , rejectDirtyReads(rejectDirtyReads)
     {
         for (auto & f : this->dirtyFiles) {
             debug("TecnixSourceAccessor: dirty file: '%s'", f);
@@ -304,6 +315,15 @@ struct TecnixSourceAccessor : SourceAccessor
      */
     std::optional<Stat> maybeLstat(const CanonPath & path) override
     {
+        if (rejectDirtyReads) {
+            requireCleanGitPath(path, false);
+            auto s = clean->maybeLstat(path);
+            // A new directory may only appear in dirtyDirs, not dirtyFiles.
+            // Never expose it through the ordinary disk-overlay fallback.
+            if (!s)
+                requireCleanGitPath(path, true);
+            return s;
+        }
         std::optional<Stat> s;
         if (path.isRoot())
             s = clean->maybeLstat(path);
@@ -319,6 +339,8 @@ struct TecnixSourceAccessor : SourceAccessor
 
     void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
     {
+        if (rejectDirtyReads)
+            requireCleanGitPath(path, false);
         if (dumpPathDepth == 0)
             trackAccess(path);
         return (isDirty(path) ? disk : clean)->readFile(path, sink, sizeCallback);
@@ -333,6 +355,8 @@ struct TecnixSourceAccessor : SourceAccessor
 
     std::string readLink(const CanonPath & path) override
     {
+        if (rejectDirtyReads)
+            requireCleanGitPath(path, false);
         if (dumpPathDepth == 0)
             trackAccess(path);
         return (isDirty(path) ? disk : clean)->readLink(path);
@@ -340,16 +364,16 @@ struct TecnixSourceAccessor : SourceAccessor
 
     std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
     {
+        if (rejectDirtyReads)
+            requireCleanGitPath(path, true);
         return (isDirty(path) ? disk : clean)->getPhysicalPath(path);
     }
 
-    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    void requireCleanGitPath(const CanonPath & path, bool includeDescendants)
     {
-        trackAccess(path);
-
         // TODO: snapshot dirty sources into Git before evaluation. Never
         // substitute the committed ID for bytes supplied by the dirty overlay.
-        auto dirty = dirtyDirs.contains(path.rel());
+        auto dirty = includeDescendants && dirtyDirs.contains(path.rel());
         for (auto ancestor = path;; ancestor.pop()) {
             dirty |= dirtyFiles.contains(ancestor.rel());
             if (ancestor.isRoot())
@@ -359,7 +383,12 @@ struct TecnixSourceAccessor : SourceAccessor
             throw Error(
                 "Git source imports do not support dirty path '%s'; TODO: snapshot dirty sources into Git before evaluation",
                 showPath(path));
+    }
 
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        trackAccess(path);
+        requireCleanGitPath(path, true);
         return clean->getGitObject(path);
     }
 
@@ -386,6 +415,8 @@ struct TecnixSourceAccessor : SourceAccessor
      */
     std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
     {
+        if (rejectDirtyReads)
+            requireCleanGitPath(path, true);
         trackAccess(path);
 
         auto rel = path.isRoot() ? std::string{} : std::string(path.rel());
@@ -432,6 +463,8 @@ struct TecnixSourceAccessor : SourceAccessor
 
     DirEntries readDirectory(const CanonPath & path) override
     {
+        if (rejectDirtyReads)
+            requireCleanGitPath(path, true);
         if (dumpPathDepth == 0)
             trackAccess(path);
 
@@ -733,6 +766,9 @@ struct WorldtreeFuseSourceAccessor : SourceAccessor
 ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
 {
     std::call_once(tecnixData(state)->tecnixRepoAccessorFlag, [&state]() {
+        if (state.fetchSettings.gitSourceImports && !state.settings.tectonixWorldtreeSocket.get().empty())
+            throw Error(
+                "git-source-imports currently requires a local Git object database, not a Worldtree projection");
         auto & sha = requireTectonixGitSha(state);
         auto commitHash = Hash::parseNonSRIUnprefixed(sha, HashAlgorithm::SHA1);
 
@@ -778,15 +814,32 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
                 dirtyFiles.insert(std::move(path));
 
             tecnixData(state)->tecnixRepoAccessor = make_ref<TecnixSourceAccessor>(
-                cleanAccessor, makeFSSourceAccessor(checkoutPath), gitFingerprints, "", std::move(dirtyFiles));
+                cleanAccessor,
+                makeFSSourceAccessor(checkoutPath),
+                gitFingerprints,
+                "",
+                std::move(dirtyFiles),
+                state.fetchSettings.gitSourceImports);
         } else {
             tecnixData(state)->tecnixRepoAccessor = make_ref<TecnixSourceAccessor>(
-                cleanAccessor, cleanAccessor, gitFingerprints, "", TecnixSourceAccessor::DirtyPathSet{});
+                cleanAccessor,
+                cleanAccessor,
+                gitFingerprints,
+                "",
+                TecnixSourceAccessor::DirtyPathSet{},
+                state.fetchSettings.gitSourceImports);
         }
 
         debug("created Tecnix repo-wide accessor");
     });
     return *tecnixData(state)->tecnixRepoAccessor;
+}
+
+std::string readTecnixManifestUnrecorded(EvalState & state)
+{
+    // getTecnixRepoAccessor always builds a TecnixSourceAccessor.
+    auto & accessor = static_cast<TecnixSourceAccessor &>(*getTecnixRepoAccessor(state));
+    return accessor.readFileUnrecorded(CanonPath(".meta/manifest.json"));
 }
 
 const nlohmann::json & getTecnixManifestJson(EvalState & state)
@@ -803,6 +856,121 @@ const nlohmann::json & getTecnixManifestJson(EvalState & state)
         }
     });
     return *tecnixData(state)->tecnixManifestJson;
+}
+
+/**
+ * Map ordinary absolute/relative checkout literals through the same accessor
+ * as Tecnix builtin paths. Constructed before EvalState initialization finishes,
+ * so repository access must stay lazy. Access control wraps this accessor, not
+ * vice versa; mapping a path must not grant permission to read it.
+ */
+struct GitSourceRootAccessor : ForwardingSourceAccessor
+{
+    EvalState & state;
+    SharedSync<std::map<std::string, std::vector<CanonPath>>> checkoutRoots;
+
+    GitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next)
+        : ForwardingSourceAccessor(next)
+        , state(state)
+    {
+    }
+
+    SourcePath resolve(const CanonPath & path)
+    {
+        auto & checkout = state.settings.tectonixCheckoutPath.get();
+        if (!checkout.empty()) {
+            std::optional<CanonPath> relative;
+            {
+                auto roots = checkoutRoots.lock();
+                auto [entry, inserted] = roots->try_emplace(checkout);
+                if (inserted) {
+                    entry->second.emplace_back(absPath(checkout).string());
+                    // Symlink resolution can canonicalize a checkout ancestor
+                    // (e.g. /var -> /private/var). Keep that spelling mapped to
+                    // Git too, instead of silently reading the dirty disk view.
+                    std::error_code ec;
+                    auto canonical = std::filesystem::weakly_canonical(checkout, ec);
+                    if (!ec)
+                        entry->second.emplace_back(canonical.string());
+                }
+                for (auto & root : entry->second)
+                    if (path.isWithin(root)) {
+                        relative = path.removePrefix(root);
+                        break;
+                    }
+            }
+            if (relative)
+                return {getTecnixRepoAccessor(state), *relative};
+        }
+        return {next, path};
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        auto source = resolve(path);
+        source.accessor->readFile(source.path, sink, sizeCallback);
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        return resolve(path).maybeLstat();
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        return resolve(path).readDirectory();
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        return resolve(path).readLink();
+    }
+
+    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
+    {
+        return resolve(path).getPhysicalPath();
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getGitObject(source.path);
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getFingerprint(source.path);
+    }
+
+    bool tracksEvalAccesses(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->tracksEvalAccesses(source.path);
+    }
+
+    void recordEvalAccess(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        source.accessor->recordEvalAccess(source.path);
+    }
+
+    std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getProvenance(source.path);
+    }
+
+    void invalidateCache(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        source.accessor->invalidateCache(source.path);
+    }
+};
+
+ref<SourceAccessor> makeGitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next)
+{
+    return make_ref<GitSourceRootAccessor>(state, next);
 }
 
 StorePath mountTecnixRepoAccessor(EvalState & state)

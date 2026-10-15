@@ -1,5 +1,6 @@
 #include "nix/util/users.hh"
 #include "nix/expr/eval-cache.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/store/sqlite.hh"
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-inline.hh"
@@ -351,7 +352,12 @@ static std::shared_ptr<AttrDb> makeAttrDb(const StoreDirConfig & cfg, const Hash
 
 EvalCache::EvalCache(
     std::optional<std::reference_wrapper<const Hash>> useCache, EvalState & state, RootLoader rootLoader)
-    : db(useCache ? makeAttrDb(*state.store, *useCache, state.symbols) : nullptr)
+    // Ordinary Nix attribute caches are keyed by the input fingerprint, not
+    // the source addressing mode. Do not reuse NAR-addressed results, or let
+    // persistent cached values bypass dirty checks/readiness in this mode.
+    // TODO: add a Git-mode cache namespace and validate materializer readiness.
+    : db(useCache && !state.fetchSettings.gitSourceImports ? makeAttrDb(*state.store, *useCache, state.symbols)
+                                                           : nullptr)
     , state(state)
     , rootLoader(rootLoader)
 {

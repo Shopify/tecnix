@@ -1,4 +1,5 @@
 #include "nix/store/store-api.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval.hh"
 #include "nix/util/mounted-source-accessor.hh"
 #include "nix/fetchers/fetch-to-store.hh"
@@ -80,15 +81,28 @@ StorePath EvalState::mountInput(
     bool requireLockable,
     bool forceNarHash)
 {
-    auto storePath = settings.lazyTrees
-                         ? StorePath::random(input.getName())
-                         : fetchToStore(fetchSettings, *store, accessor, FetchMode::Copy, input.getName());
+    if (fetchSettings.gitSourceImports
+        && (forceNarHash || originalInput.getNarHash() || input.getNarHash()
+            || (requireLockable && (!settings.lazyTrees || !settings.lazyLocks || !input.isLocked(fetchSettings)))))
+        throw Error("NAR-pinned inputs are unsupported with git-source-imports");
+
+    auto storePath =
+        settings.lazyTrees
+            ? StorePath::random(input.getName())
+            : fetchToStore(
+                  fetchSettings,
+                  *store,
+                  accessor,
+                  fetchSettings.gitSourceImports && settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
+                  input.getName());
 
     allowPath(storePath); // FIXME: should just whitelist the entire virtual store
 
     std::optional<Hash> _narHash;
 
     auto getNarHash = [&]() {
+        if (fetchSettings.gitSourceImports)
+            throw Error("NAR-pinned inputs are unsupported with git-source-imports");
         if (!_narHash) {
             if (store->isValidPath(storePath))
                 _narHash = store->queryPathInfo(storePath)->narHash;
