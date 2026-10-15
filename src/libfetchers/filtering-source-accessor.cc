@@ -62,6 +62,14 @@ std::pair<CanonPath, std::optional<std::string>> FilteringSourceAccessor::getFin
     return next->getFingerprint(prefix / path);
 }
 
+std::optional<GitObjectSource> FilteringSourceAccessor::getGitObject(const CanonPath & path)
+{
+    checkAccess(path);
+    // An arbitrary predicate can hide descendants even if this path is
+    // allowed. Never certify the unfiltered underlying object as this view.
+    throw Error("Git source imports do not support path filtering at '%s'", showPath(path));
+}
+
 bool FilteringSourceAccessor::tracksEvalAccesses(const CanonPath & path)
 {
     return isAllowed(path) && next->tracksEvalAccesses(prefix / path);
@@ -120,6 +128,16 @@ struct AllowListSourceAccessorImpl : AllowListSourceAccessor
         // cannot be inherited/overriden externally)
         knownAllowed.lock()->insert(path);
         return true;
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        checkAccess(path);
+        // A prefix grant covers the entire subtree. An exact-path grant
+        // only suffices for a leaf; it must not expose excluded descendants.
+        if (!path.isAllowed(*allowedPrefixes.readLock()) && next->lstat(prefix / path).type == tDirectory)
+            throw Error("Git source imports do not support path filtering at '%s'", showPath(path));
+        return next->getGitObject(prefix / path);
     }
 
     void allowPrefix(CanonPath prefix) override

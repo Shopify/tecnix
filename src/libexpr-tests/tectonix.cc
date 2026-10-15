@@ -196,6 +196,54 @@ public:
 // Phase 4: Builtin Tests - __unsafeTectonixInternalManifest
 // ============================================================================
 
+TEST_F(TectonixTest, gitObjectSource_matches_the_pinned_tree)
+{
+    auto ctx = createTectonixContext();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto repo = getWorldRepo(*ctx->state);
+    auto tree = repo->getCommitTree(Hash::parseNonSRIUnprefixed(commitSha, HashAlgorithm::SHA1));
+    for (auto path : {CanonPath::root, CanonPath("areas/tools/dev"), CanonPath("areas/tools/dev/zone.nix")}) {
+        auto source = accessor->getGitObject(path);
+        ASSERT_TRUE(source);
+        auto expected = repo->getPathInfo(tree, std::string(path.rel()));
+        ASSERT_TRUE(expected);
+        EXPECT_EQ(source->oid, expected->oid);
+    }
+}
+
+TEST_F(TectonixTest, gitObjectSource_rejects_dirty_paths_and_ancestors)
+{
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    writeFile("areas/tools/dev/new.txt", "untracked");
+    std::filesystem::remove(repoPath / "areas/tools/dev/README.md");
+    auto ctx = createTectonixContext(true);
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+
+    for (auto path : {
+             CanonPath("areas/tools/dev/zone.nix"),
+             CanonPath("areas/tools/dev/new.txt"),
+             CanonPath("areas/tools/dev/README.md"),
+             CanonPath("areas/tools/dev"),
+             CanonPath("areas/tools"),
+             CanonPath::root,
+         }) {
+        try {
+            accessor->getGitObject(path);
+            FAIL() << "accepted dirty Git source " << path;
+        } catch (Error & e) {
+            EXPECT_THAT(e.msg(), testing::HasSubstr("do not support dirty path"));
+            EXPECT_THAT(e.msg(), testing::HasSubstr("TODO: snapshot dirty sources into Git"));
+        }
+    }
+    EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec/zone.nix")));
+    EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec")));
+    EXPECT_THROW(accessor->getGitObject(CanonPath("areas/tools/dev/zone.nix/child")), Error);
+
+    // This first slice adds an explicit identity query, not a global change
+    // to existing dirty-read semantics. The opt-in evaluator guard follows.
+    EXPECT_EQ(accessor->readFile(CanonPath("areas/tools/dev/zone.nix")), "{ changed = true; }");
+}
+
 TEST_F(TectonixTest, manifest_returns_path_to_metadata_mapping)
 {
     auto ctx = createTectonixContext();

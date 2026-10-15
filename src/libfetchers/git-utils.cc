@@ -920,6 +920,27 @@ struct GitSourceAccessor : SourceAccessor
         fingerprint = options.makeFingerprint(rev);
     }
 
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        auto state(state_.lock());
+        if (state->options.exportIgnore || state->options.smudgeLfs || state->options.submodules)
+            throw Error("Git source imports require an unfiltered, unsmudged accessor for '%s'", showPath(path));
+
+        auto oid = git_object_id(state->root.get());
+        if (!path.isRoot()) {
+            auto entry = need(*state, path);
+            auto type = git_tree_entry_type(entry);
+            if (type != GIT_OBJECT_TREE && type != GIT_OBJECT_BLOB)
+                throw Error("Git source imports do not support gitlinks at '%s'", showPath(path));
+            oid = git_tree_entry_id(entry);
+        }
+
+        return GitObjectSource{
+            .gitDir = git_repository_path(*state->repo),
+            .oid = toHash(*oid),
+        };
+    }
+
     void readBlob(const CanonPath & path, bool symlink, Sink & sink, std::function<void(uint64_t)> sizeCallback)
     {
         auto state(state_.lock());

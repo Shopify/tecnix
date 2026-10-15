@@ -1,0 +1,148 @@
+#include "nix/fetchers/filtering-source-accessor.hh"
+#include "nix/util/forwarding-source-accessor.hh"
+#include "nix/util/memory-source-accessor.hh"
+#include "nix/util/mounted-source-accessor.hh"
+
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <gtest/gtest.h>
+
+namespace nix {
+
+namespace {
+
+struct IdentityAccessor : MemorySourceAccessor
+{
+    std::optional<CanonPath> lastLookup;
+    size_t lookups = 0;
+
+    GitObjectSource object{
+        .gitDir = "/objects/repository.git",
+        .oid = Hash::parseNonSRIUnprefixed("1111111111111111111111111111111111111111", HashAlgorithm::SHA1),
+    };
+
+    IdentityAccessor()
+    {
+        addFile(CanonPath("dir/file"), "contents");
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        lastLookup = path;
+        lookups++;
+        if (!maybeLstat(path))
+            throw FileNotFound("missing test path '%s'", path);
+        return object;
+    }
+
+    // Identity forwarding must not fall back to reading/hashing the content.
+    void readFile(const CanonPath &, Sink &, fun<void(uint64_t)>) override
+    {
+        throw Error("unexpected blob read during identity lookup");
+    }
+
+    DirEntries readDirectory(const CanonPath &) override
+    {
+        throw Error("unexpected directory traversal during identity lookup");
+    }
+};
+
+MakeNotAllowedError denied()
+{
+    return [](const CanonPath & path) { return RestrictedPathError("test access denied: '%s'", path); };
+}
+
+struct PredicateAccessor : FilteringSourceAccessor
+{
+    using FilteringSourceAccessor::FilteringSourceAccessor;
+
+    bool isAllowed(const CanonPath & path) override
+    {
+        return path != CanonPath("denied");
+    }
+};
+
+} // namespace
+
+TEST(GitSourceAccessor, fingerprints_do_not_imply_git_identity)
+{
+    auto memory = make_ref<MemorySourceAccessor>();
+    memory->addFile(CanonPath("file"), "contents");
+    memory->fingerprint = "git:1111111111111111111111111111111111111111";
+    EXPECT_FALSE(memory->getGitObject(CanonPath("file")));
+}
+
+TEST(GitSourceAccessor, forwarding_preserves_identity)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto forwarded = make_ref<ForwardingSourceAccessor>(source);
+    EXPECT_EQ(forwarded->getGitObject(CanonPath("dir/file")), source->object);
+    EXPECT_EQ(source->lastLookup, CanonPath("dir/file"));
+    EXPECT_EQ(source->lookups, 1);
+}
+
+TEST(GitSourceAccessor, mounts_remap_paths_but_reject_composite_subtrees)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto mounts = makeMountedSourceAccessor({
+        {CanonPath::root, makeEmptySourceAccessor()},
+        {CanonPath("mount"), source},
+    });
+    EXPECT_EQ(mounts->getGitObject(CanonPath("mount/dir")), source->object);
+    EXPECT_EQ(source->lastLookup, CanonPath("dir"));
+    EXPECT_FALSE(mounts->getGitObject(CanonPath::root));
+
+    mounts->mount(CanonPath("mount/dir/other"), makeEmptySourceAccessor());
+    EXPECT_FALSE(mounts->getGitObject(CanonPath("mount")));
+    EXPECT_FALSE(mounts->getGitObject(CanonPath("mount/dir")));
+    EXPECT_EQ(mounts->getGitObject(CanonPath("mount/dir/file")), source->object);
+    EXPECT_EQ(source->lookups, 2);
+}
+
+TEST(GitSourceAccessor, union_does_not_certify_shadowed_content_or_merged_directories)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto overlay = make_ref<MemorySourceAccessor>();
+    overlay->addFile(CanonPath("dir/file"), "different contents");
+    source->addFile(CanonPath("dir/unshadowed"), "clean");
+    auto combined = makeUnionSourceAccessor({overlay, source}, nullptr);
+
+    EXPECT_FALSE(combined->getGitObject(CanonPath("dir/file")));
+    EXPECT_FALSE(combined->getGitObject(CanonPath("dir")));
+    EXPECT_EQ(source->lookups, 0);
+    EXPECT_EQ(combined->getGitObject(CanonPath("dir/unshadowed")), source->object);
+    EXPECT_EQ(source->lastLookup, CanonPath("dir/unshadowed"));
+}
+
+TEST(GitSourceAccessor, union_forwards_an_unmerged_subtree)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto combined = makeUnionSourceAccessor({makeEmptySourceAccessor(), source}, nullptr);
+    EXPECT_EQ(combined->getGitObject(CanonPath("dir")), source->object);
+    EXPECT_EQ(source->lastLookup, CanonPath("dir"));
+}
+
+TEST(GitSourceAccessor, arbitrary_filters_fail_even_when_the_path_is_allowed)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto filtered = make_ref<PredicateAccessor>(SourcePath(source), denied());
+    EXPECT_THROW(filtered->getGitObject(CanonPath("denied")), RestrictedPathError);
+    EXPECT_THROW(filtered->getGitObject(CanonPath("dir")), Error);
+    EXPECT_THROW(filtered->getGitObject(CanonPath("dir/file")), Error);
+    EXPECT_EQ(source->lookups, 0);
+}
+
+TEST(GitSourceAccessor, allowlists_require_a_complete_subtree_grant)
+{
+    auto source = make_ref<IdentityAccessor>();
+    auto filtered = AllowListSourceAccessor::create(source, {}, {CanonPath("dir"), CanonPath("dir/file")}, denied());
+    EXPECT_THROW(filtered->getGitObject(CanonPath("denied")), RestrictedPathError);
+    EXPECT_THROW(filtered->getGitObject(CanonPath("dir")), Error);
+    EXPECT_EQ(source->lookups, 0);
+    EXPECT_EQ(filtered->getGitObject(CanonPath("dir/file")), source->object);
+
+    filtered->allowPrefix(CanonPath("dir"));
+    EXPECT_EQ(filtered->getGitObject(CanonPath("dir")), source->object);
+    EXPECT_EQ(source->lookups, 2);
+}
+
+} // namespace nix

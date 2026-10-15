@@ -109,6 +109,26 @@ struct UnionSourceAccessor : SourceAccessor
         return {path, std::nullopt};
     }
 
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        std::shared_ptr<SourceAccessor> selected;
+        for (auto & accessor : accessors) {
+            auto st = accessor->maybeLstat(path);
+            if (!st)
+                continue;
+            if (selected)
+                // readDirectory merges these views. Neither object's ID is
+                // an identity for that merge, even if one has no Git identity.
+                return std::nullopt;
+            if (st->type != tDirectory)
+                // For files, use the first visible accessor, not the first
+                // one willing to return an ID (which might be shadowed).
+                return accessor->getGitObject(path);
+            selected = accessor.get_ptr();
+        }
+        return selected ? selected->getGitObject(path) : std::nullopt;
+    }
+
     std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
     {
         for (auto & accessor : accessors) {

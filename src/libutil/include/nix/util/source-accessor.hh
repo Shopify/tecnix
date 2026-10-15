@@ -39,6 +39,20 @@ MakeError(NotADirectory, SourceAccessorError);
 MakeError(NotARegularFile, SourceAccessorError);
 
 /**
+ * An existing tree or blob in a Git object database. The hash algorithm is
+ * carried by `oid`. Root blob mode is deliberately absent: executable files,
+ * ordinary files and symlinks with the same bytes have the same object ID.
+ * `gitDir` locates the object database; it is not part of content identity.
+ */
+struct GitObjectSource
+{
+    std::filesystem::path gitDir;
+    Hash oid;
+
+    bool operator==(const GitObjectSource &) const = default;
+};
+
+/**
  * A read-only filesystem abstraction. This is used by the Nix
  * evaluator and elsewhere for accessing sources in various
  * filesystem-like entities (such as the real filesystem, tarballs or
@@ -229,6 +243,21 @@ struct SourceAccessor : std::enable_shared_from_this<SourceAccessor>
     virtual std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path)
     {
         return {path, fingerprint};
+    }
+
+    /**
+     * Return an existing raw Git object for this path, without reading blobs,
+     * serializing a NAR or recursively hashing descendants. Like lstat(), this
+     * does not follow symlinks. A root blob intentionally loses its entry mode.
+     *
+     * nullopt means this accessor cannot certify raw Git identity. It must not
+     * be treated as permission to hash/copy a source in Git-only import mode.
+     * Dirty or filtered accessors must not return their underlying clean ID.
+     * Access-control checks and semantic dependency recording still apply.
+     */
+    virtual std::optional<GitObjectSource> getGitObject(const CanonPath & path)
+    {
+        return std::nullopt;
     }
 
     /**

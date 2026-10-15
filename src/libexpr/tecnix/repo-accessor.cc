@@ -343,6 +343,26 @@ struct TecnixSourceAccessor : SourceAccessor
         return (isDirty(path) ? disk : clean)->getPhysicalPath(path);
     }
 
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        trackAccess(path);
+
+        // TODO: snapshot dirty sources into Git before evaluation. Never
+        // substitute the committed ID for bytes supplied by the dirty overlay.
+        auto dirty = dirtyDirs.contains(path.rel());
+        for (auto ancestor = path;; ancestor.pop()) {
+            dirty |= dirtyFiles.contains(ancestor.rel());
+            if (ancestor.isRoot())
+                break;
+        }
+        if (dirty)
+            throw Error(
+                "Git source imports do not support dirty path '%s'; TODO: snapshot dirty sources into Git before evaluation",
+                showPath(path));
+
+        return clean->getGitObject(path);
+    }
+
     /** The fingerprint of `path` in the clean tree, before the dirty overlay. */
     std::pair<CanonPath, std::optional<std::string>> cleanFingerprint(const CanonPath & path)
     {
