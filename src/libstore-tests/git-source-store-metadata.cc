@@ -2,6 +2,7 @@
 
 #include "nix/store/local-store.hh"
 #include "nix/store/nar-info-disk-cache.hh"
+#include "nix/store/nar-info.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/sqlite.hh"
 #include "nix/util/file-system.hh"
@@ -50,7 +51,7 @@ TEST_F(GitSourceStoreMetadataTest, registerAndReopenLegacyAndTaggedRows)
         store.registerValidPath(git);
         store.registerValidPath(git); // Exercise UpdatePathInfo as well.
 
-        SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = false});
+        SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL});
         SQLiteStmt query(db, "select hash, narSize, ca from ValidPaths where path = ?");
         {
             auto row(query.use().apply(store.printStorePath(git.path)));
@@ -92,7 +93,7 @@ TEST_F(GitSourceStoreMetadataTest, rejectsCorruptRowsOnReopen)
             LocalStore store(config);
             auto info = gitInfo(store);
             store.registerValidPath(info);
-            SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = false});
+            SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL});
             db.exec("update ValidPaths set " + std::string(assignment));
             SQLiteStmt query(db, "select path from ValidPaths");
             auto row(query.use());
@@ -103,7 +104,7 @@ TEST_F(GitSourceStoreMetadataTest, rejectsCorruptRowsOnReopen)
             LocalStore store(config);
             EXPECT_THROW(store.queryPathInfo(*corrupted), Error);
             // Clear only this isolated fixture, then test a fresh corrupted row.
-            SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = false});
+            SQLite db(store.dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL});
             db.exec("delete from ValidPaths");
         }
     }
@@ -126,7 +127,9 @@ TEST_F(GitSourceStoreMetadataTest, gitOnlyEntryEvictsLegacyDiskCacheRow)
     std::string storeDir = "/nix/store";
     StoreDirConfig store{storeDir};
     auto git = std::make_shared<ValidPathInfo>(gitInfo(store));
-    auto ordinary = std::make_shared<ValidPathInfo>(*git);
+    auto ordinary = std::make_shared<NarInfo>(*git);
+    ordinary->url = "nar/fixture.nar";
+    ordinary->compression = "none";
     ordinary->narHash = hashString(HashAlgorithm::SHA256, "real NAR");
     ordinary->narSize = 100;
     auto cache =
