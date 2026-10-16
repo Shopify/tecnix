@@ -118,7 +118,7 @@ SV *
 StoreWrapper::queryPathHash(char * path)
     PPCODE:
         try {
-            auto s = THIS->store->queryPathInfo(THIS->store->parseStorePath(path))->narHash.to_string(HashFormat::Nix32, true);
+            auto s = THIS->store->queryPathInfo(THIS->store->parseStorePath(path))->requireNarHash().to_string(HashFormat::Nix32, true);
             XPUSHs(sv_2mortal(newSVpv(s.c_str(), 0)));
         } catch (Error & e) {
             croak("%s", e.what());
@@ -142,11 +142,11 @@ StoreWrapper::queryPathInfo(char * path, int base32)
     PPCODE:
         try {
             auto info = THIS->store->queryPathInfo(THIS->store->parseStorePath(path));
+            auto s = info->requireNarHash().to_string(base32 ? HashFormat::Nix32 : HashFormat::Base16, true);
             if (!info->deriver)
                 XPUSHs(&PL_sv_undef);
             else
                 XPUSHs(sv_2mortal(newSVpv(THIS->store->printStorePath(*info->deriver).c_str(), 0)));
-            auto s = info->narHash.to_string(base32 ? HashFormat::Nix32 : HashFormat::Base16, true);
             XPUSHs(sv_2mortal(newSVpv(s.c_str(), 0)));
             mXPUSHi(info->registrationTime);
             mXPUSHi(info->narSize);

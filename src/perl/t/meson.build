@@ -7,6 +7,7 @@
 
 nix_perl_tests = files(
   'init.t',
+  'path-info.t',
 )
 
 nix_perl_tests_copy_tgts = []
