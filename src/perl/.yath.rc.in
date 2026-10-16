@@ -1,2 +1,4 @@
 [test]
 -I=rel(@lib_dir@)
+-I=@dbi_path@
+-I=@dbd_sqlite_path@

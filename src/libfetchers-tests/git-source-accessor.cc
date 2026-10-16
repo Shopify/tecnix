@@ -26,7 +26,12 @@ struct IdentityAccessor : MemorySourceAccessor
 
     IdentityAccessor()
     {
-        addFile(CanonPath("dir/file"), "contents");
+        // addFile() returns a SourcePath via shared_from_this(), which is not
+        // available until make_ref() has finished constructing this accessor.
+        MemorySink sink{*this};
+        sink.createDirectory(CanonPath::root);
+        sink.createDirectory(CanonPath("dir"));
+        sink.createRegularFile(CanonPath("dir/file"), [](auto & file) { file("contents"); });
     }
 
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override

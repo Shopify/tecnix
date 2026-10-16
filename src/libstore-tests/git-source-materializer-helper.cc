@@ -55,6 +55,13 @@ int main(int argc, char ** argv)
         return mkfifo((destination / "must-not-traverse").c_str(), 0600) == 0 ? 0 : 81;
     }
     if (mode == "signal") {
+        // Test harnesses can inherit a blocked or ignored SIGTERM. Make this
+        // fixture terminate by signal regardless of the parent signal state.
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGTERM);
+        if (std::signal(SIGTERM, SIG_DFL) == SIG_ERR || sigprocmask(SIG_UNBLOCK, &signals, nullptr) != 0)
+            return 88;
         std::cerr << "helper-terminated\n" << std::flush;
         std::raise(SIGTERM);
         return 85;

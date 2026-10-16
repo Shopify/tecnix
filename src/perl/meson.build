@@ -180,6 +180,9 @@ subdir(lib_dir)
 if get_option('tests').enabled()
   yath_rc_conf = configuration_data()
   yath_rc_conf.set('lib_dir', lib_dir)
+  # yath runs test files with its own module search path, not Perl's build-time @INC.
+  yath_rc_conf.set('dbi_path', get_option('dbi_path'))
+  yath_rc_conf.set('dbd_sqlite_path', get_option('dbd_sqlite_path'))
   configure_file(
     output : '.yath.rc',
     input : '.yath.rc.in',
