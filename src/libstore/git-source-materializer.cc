@@ -35,9 +35,12 @@ static std::filesystem::path absolutePath(std::string_view path, std::string_vie
 GitSourceMaterializer::GitSourceMaterializer(const GitSourceMaterializerSettings & settings)
     : program(absolutePath(settings.program.get(), "git-source-materializer"))
     , cleanupProgram(absolutePath(settings.cleanupProgram.get(), "git-source-cleanup"))
-    , gitDir(absolutePath(settings.gitDir.get(), "git-source-materializer-git-dir"))
+    , gitDir(
+          settings.gitDir.get().empty() ? std::filesystem::path{}
+                                        : absolutePath(settings.gitDir.get(), "git-source-materializer-git-dir"))
 {
-    if (program == program.root_path() || cleanupProgram == cleanupProgram.root_path() || gitDir == gitDir.root_path())
+    if (program == program.root_path() || cleanupProgram == cleanupProgram.root_path()
+        || (!gitDir.empty() && gitDir == gitDir.root_path()))
         throw Error("Git source executables and Git directory must not be the filesystem root");
 }
 
@@ -78,10 +81,8 @@ struct DiagnosticTail : Sink
 
 void GitSourceMaterializer::validateSource(const GitObjectSource & source) const
 {
-    // Compare spellings only: never walk a client-selected repository, nor use
-    // it as the helper's GIT_DIR. Repository aliases require future negotiation.
-    if (absolutePath(source.gitDir.string(), "client Git directory") != gitDir)
-        throw Error("Git source repository does not match the daemon-configured Git directory");
+    // Requests carry no repository: the daemon's helpers resolve object IDs
+    // from their own object source (e.g. a worldtree or Git object database).
     if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)
         throw Error("Git source materialization requires a SHA-1 or SHA-256 object ID");
 }
@@ -120,7 +121,7 @@ runGitSourceHelper(const std::filesystem::path & program, const std::filesystem:
             .lookupPath = false,
             .args = args,
             .chdir = "/",
-            .environment = OsStringMap{{"GIT_DIR", gitDir.native()}},
+            .environment = gitDir.empty() ? OsStringMap{} : OsStringMap{{"GIT_DIR", gitDir.native()}},
             .input = std::string{},
             .standardOut = &diagnostics,
             .mergeStderrToStdout = true,

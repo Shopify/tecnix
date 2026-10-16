@@ -90,9 +90,10 @@ TEST_F(GitSourceImportTest, importsCachesAndReopensWithoutNarHash)
         EXPECT_EQ(info->narSize, 0u);
         EXPECT_TRUE(pathExists(store->gitSourceStateDir / path->to_string()));
         EXPECT_EQ(store->addGitSource("source", source), *path);
-        auto wrongRepo = source;
-        wrongRepo.gitDir = root / "other.git";
-        EXPECT_THROW(store->addGitSource("source", wrongRepo), Error);
+        // A client-side repository is not part of identity and is ignored.
+        auto otherRepo = source;
+        otherRepo.gitDir = root / "other.git";
+        EXPECT_EQ(store->addGitSource("source", otherRepo), *path);
     }
     {
         auto store = open();

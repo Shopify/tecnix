@@ -18,13 +18,14 @@ int main(int argc, char ** argv)
 #else
     auto mode = std::filesystem::path(argv[0]).filename().string();
     if (mode.starts_with("cleanup")) {
-        if (argc != 2 || !std::getenv("GIT_DIR") || std::filesystem::current_path() != "/"
-            || std::cin.get() != std::char_traits<char>::eof())
+        if (argc != 2 || std::filesystem::current_path() != "/" || std::cin.get() != std::char_traits<char>::eof()
+            || (mode == "cleanup-count" && !std::getenv("GIT_DIR")))
             return 86;
         unsigned int variables = 0;
         for (auto entry = environ; *entry; entry++)
             variables++;
-        if (variables != 1)
+        // The environment is empty except for the optional daemon GIT_DIR.
+        if (variables != (std::getenv("GIT_DIR") ? 1u : 0u))
             return 87;
         if (mode == "cleanup-fail") {
             std::cerr << "cleanup-failed";
@@ -73,7 +74,7 @@ int main(int argc, char ** argv)
     }
 
     auto gitDir = std::getenv("GIT_DIR");
-    if (!gitDir)
+    if (!gitDir && mode == "record-count")
         return 82;
     if (mode == "record-count")
         std::ofstream(std::filesystem::path(gitDir) / "calls", std::ios::app) << "call\n";
@@ -85,7 +86,7 @@ int main(int argc, char ** argv)
     {
         std::ofstream out(destination);
         out << argv[1] << '\n'
-            << gitDir << '\n'
+            << (gitDir ? gitDir : "") << '\n'
             << std::filesystem::current_path().string() << '\n'
             << variables << '\n';
         if (!out)

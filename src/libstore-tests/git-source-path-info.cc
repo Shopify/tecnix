@@ -339,7 +339,9 @@ TEST_F(GitSourcePathInfoTest, importRequestRoundTripAndInvalidName)
         auto decoded =
             WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(store, {.from = source, .version = version});
         EXPECT_EQ(decoded.name, request.name);
-        EXPECT_EQ(decoded.source.gitDir, request.source.gitDir);
+        // The wire carries the object ID only: no repository spelling.
+        EXPECT_TRUE(decoded.source.gitDir.empty());
+        EXPECT_EQ(sink.s.find("/repo.git"), std::string::npos);
         EXPECT_EQ(decoded.source.oid, request.source.oid);
         EXPECT_TRUE(decoded.repair);
         request.name = "../outside";

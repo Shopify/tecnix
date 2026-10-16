@@ -52,7 +52,23 @@ printf '%s\n' "$1" >> "$GIT_DIR/cleanups"
 "$rm" -rf -- "$1"
 HELPER
 } > "$cleanup"
-chmod +x "$materializer" "$cleanup"
+# Client-side identity resolver: Tecnix never derives IDs from a Git directory.
+resolver="$TEST_ROOT/git-source-resolve"
+{
+    printf '#!%s\n' "$(type -P bash)"
+    printf 'git=%q\nrepo=%q\n' "$(type -P git)" "$repo"
+    cat <<'HELPER'
+set -eu -o pipefail
+[[ $# == 2 ]]
+printf '%s\n' "$1:$2" >> "$repo/.git/resolutions"
+oid=$("$git" -C "$repo" rev-parse --verify --quiet "$1:$2")
+case $("$git" -C "$repo" cat-file -t "$oid") in
+    blob | tree) printf '%s\n' "$oid" ;;
+    *) exit 1 ;;
+esac
+HELPER
+} > "$resolver"
+chmod +x "$materializer" "$cleanup" "$resolver"
 printf '\ngit-source-materializer = %s\ngit-source-cleanup = %s\ngit-source-materializer-git-dir = %s\n' \
     "$materializer" "$cleanup" "$repo/.git" >> "$NIX_CONF_DIR/nix.conf"
 killDaemon
@@ -63,6 +79,7 @@ import_path() {
     shift
     nix-instantiate --eval --strict --json --read-write-mode \
         --option git-source-imports true \
+        --option git-source-object-resolver "$resolver" \
         --option tectonix-git-dir "$repo/.git" \
         --option tectonix-git-sha "$revision" \
         --option tectonix-checkout-path "$repo" \
@@ -71,6 +88,7 @@ import_path() {
 
 # Trusted clients also cannot override either executable.
 blob=$(import_path source/blob --option git-source-materializer /must-not-run --option git-source-cleanup /must-not-run)
+grep -qxF "$revision:source/blob" "$repo/.git/resolutions"
 [[ $(cat "$blob") == hello ]]
 [[ ! -x "$blob" ]] # Raw standalone blob identity has no executable bit.
 [[ $(cat "$repo/.git/materializations") == "$blobOid" ]]

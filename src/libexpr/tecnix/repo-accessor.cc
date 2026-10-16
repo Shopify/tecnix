@@ -23,6 +23,7 @@
 #include "nix/util/mounted-source-accessor.hh"
 #include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/strings.hh"
+#include "nix/util/sync.hh"
 #include "nix/util/util.hh"
 
 #include <nlohmann/json.hpp>
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -175,6 +177,51 @@ static std::string gitFingerprintWithMode(const Hash & oid, uint32_t mode)
  * is load-bearing for Tecnix source-closure validity, so callers that can
  * tolerate an unknown dirty state must catch explicitly.
  */
+/**
+ * Resolve the raw object ID of `path` at `commit` with the configured resolver.
+ * The resolver is trusted: Tecnix only validates the encoding, never the bytes.
+ */
+static Hash runGitSourceObjectResolver(
+    const std::string & program, const std::string & commit, const CanonPath & path, const std::string & cwd)
+{
+    StringMap environment = getEnv();
+    for (auto name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"})
+        environment.erase(name);
+    OsStringMap osEnvironment;
+    for (auto & [name, value] : environment)
+        osEnvironment.emplace(name, value);
+    StringSink output;
+    try {
+        runProgram2({
+            .program = program,
+            .lookupPath = false,
+            .args = {commit, std::string(path.rel())},
+            .chdir = cwd,
+            .environment = std::move(osEnvironment),
+            .input = std::string{},
+            .standardOut = &output,
+        });
+    } catch (ExecError & e) {
+        throw Error(
+            "git-source-object-resolver '%s' failed for '%s' at %s: %s",
+            program,
+            path,
+            commit,
+            statusToString(e.status));
+    }
+    std::string_view oid = output.s;
+    if (oid.ends_with('\n'))
+        oid.remove_suffix(1);
+    auto valid = (oid.size() == 40 || oid.size() == 64)
+                 && std::ranges::all_of(oid, [](char c) { return std::isdigit(c) || (c >= 'a' && c <= 'f'); });
+    if (!valid)
+        throw Error(
+            "git-source-object-resolver '%s' returned an invalid object ID for '%s'; expected one full lowercase SHA-1 or SHA-256 ID",
+            program,
+            path);
+    return Hash::parseNonSRIUnprefixed(oid, oid.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
+}
+
 static std::vector<std::string> gitStatusDirtyPaths(const std::string & checkoutPath)
 {
     StringMap gitEnvironment = getEnv();
@@ -232,6 +279,8 @@ struct TecnixSourceAccessor : SourceAccessor
     std::string repoPrefix;
     DirtyPathSet dirtyFiles, dirtyDirs;
     bool rejectDirtyReads;
+    /** Git-source-imports identity source; empty outside that mode. */
+    std::function<GitObjectSource(const CanonPath &)> resolveGitObject;
 
     TecnixSourceAccessor(
         ref<SourceAccessor> clean,
@@ -389,6 +438,8 @@ struct TecnixSourceAccessor : SourceAccessor
     {
         trackAccess(path);
         requireCleanGitPath(path, true);
+        if (resolveGitObject)
+            return resolveGitObject(path);
         return clean->getGitObject(path);
     }
 
@@ -766,9 +817,10 @@ struct WorldtreeFuseSourceAccessor : SourceAccessor
 ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
 {
     std::call_once(tecnixData(state)->tecnixRepoAccessorFlag, [&state]() {
-        if (state.fetchSettings.gitSourceImports && !state.settings.tectonixWorldtreeSocket.get().empty())
-            throw Error(
-                "git-source-imports currently requires a local Git object database, not a Worldtree projection");
+        auto resolver = state.fetchSettings.gitSourceObjectResolver.get();
+        if (state.fetchSettings.gitSourceImports
+            && (resolver.empty() || !std::filesystem::path(resolver).is_absolute()))
+            throw Error("git-source-imports requires an absolute git-source-object-resolver executable");
         auto & sha = requireTectonixGitSha(state);
         auto commitHash = Hash::parseNonSRIUnprefixed(sha, HashAlgorithm::SHA1);
 
@@ -828,6 +880,20 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
                 "",
                 TecnixSourceAccessor::DirtyPathSet{},
                 state.fetchSettings.gitSourceImports);
+        }
+        if (state.fetchSettings.gitSourceImports) {
+            // Identities are immutable for the pinned commit; cache per path.
+            // Callers still pass dirty checks and access recording every time.
+            auto cwd = isTectonixSourceAvailable(state) ? state.settings.tectonixCheckoutPath.get() : std::string("/");
+            auto cache = std::make_shared<Sync<std::map<std::string, Hash, std::less<>>>>();
+            auto & accessor = dynamic_cast<TecnixSourceAccessor &>(**tecnixData(state)->tecnixRepoAccessor);
+            accessor.resolveGitObject = [resolver, sha, cwd, cache](const CanonPath & path) {
+                if (auto hit = get(*cache->lock(), path.rel()))
+                    return GitObjectSource{.oid = *hit};
+                auto oid = runGitSourceObjectResolver(resolver, sha, path, cwd);
+                cache->lock()->insert_or_assign(std::string(path.rel()), oid);
+                return GitObjectSource{.oid = oid};
+            };
         }
 
         debug("created Tecnix repo-wide accessor");

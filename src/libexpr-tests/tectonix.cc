@@ -156,6 +156,14 @@ public:
             : store(openStore("dummy://"))
         {
             fetchSettings.gitSourceImports = gitSources;
+            if (gitSources) {
+                // The resolver contract's reference implementation: plain Git.
+                auto resolver = repoPath / ".git" / "tecnix-test-resolver";
+                std::ofstream(resolver) << "#!/bin/sh\nexec git -C '" << repoPath.string()
+                                        << "' rev-parse --verify --quiet \"$1:$2\"\n";
+                std::filesystem::permissions(resolver, std::filesystem::perms::owner_all);
+                fetchSettings.gitSourceObjectResolver = resolver.string();
+            }
             evalSettings.nixPath = {};
             evalSettings.tectonixGitDir = (repoPath / ".git").string();
             evalSettings.tectonixGitSha = commitSha;
@@ -272,7 +280,77 @@ public:
     {
         return std::make_unique<TectonixEvalContext>(repoPath, commitSha, true, std::filesystem::path{}, true);
     }
+
+    std::filesystem::path fakeResolver(const std::string & body)
+    {
+        auto path = repoPath / ".git" / "fake-resolver";
+        std::ofstream(path) << "#!/bin/sh\n" << body << "\n";
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+        return path;
+    }
 };
+
+TEST_F(TectonixGitSourceTest, resolver_is_required_and_matches_the_pinned_tree)
+{
+    {
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = "";
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state), Error);
+    }
+    {
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = "relative-resolver";
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state), Error);
+    }
+    auto ctx = gitContext();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto repo = getWorldRepo(*ctx->state);
+    auto tree = repo->getCommitTree(Hash::parseNonSRIUnprefixed(commitSha, HashAlgorithm::SHA1));
+    for (auto path : {CanonPath::root, CanonPath("areas/tools/dev"), CanonPath("areas/tools/dev/zone.nix")}) {
+        auto source = accessor->getGitObject(path);
+        ASSERT_TRUE(source);
+        EXPECT_TRUE(source->gitDir.empty());
+        EXPECT_EQ(source->oid, repo->getPathInfo(tree, std::string(path.rel()))->oid);
+    }
+    EXPECT_THROW(accessor->getGitObject(CanonPath("areas/tools/missing")), Error);
+}
+
+TEST_F(TectonixGitSourceTest, worldtree_projection_uses_the_resolver_without_a_git_dir)
+{
+    auto mount = repoPath / "worldtree";
+    auto manifestDir = mount / "tecnix" / commitSha / "W-000000";
+    std::filesystem::create_directories(manifestDir);
+    std::ofstream(manifestDir / "manifest.json") << TEST_MANIFEST;
+    auto log = repoPath / ".git" / "resolver.log";
+    auto oid = std::string(40, 'a');
+    auto resolver = fakeResolver("printf '%s:%s\\n' \"$1\" \"$2\" >> '" + log.string() + "'\necho " + oid);
+    auto ctx = std::make_unique<TectonixEvalContext>(repoPath, commitSha, false, mount, true);
+    ctx->evalSettings.tectonixGitDir = (repoPath / "no-such-git-dir").string();
+    ctx->fetchSettings.gitSourceObjectResolver = resolver.string();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto expected = Hash::parseNonSRIUnprefixed(oid, HashAlgorithm::SHA1);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, expected);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, expected); // Cached per path.
+    EXPECT_EQ(accessor->getGitObject(CanonPath::root)->oid, expected);
+    EXPECT_EQ(readFile(log), commitSha + ":areas/tools/dev\n" + commitSha + ":\n");
+    EXPECT_FALSE(std::filesystem::exists(repoPath / "no-such-git-dir"));
+}
+
+TEST_F(TectonixGitSourceTest, invalid_or_failed_resolver_output_is_rejected)
+{
+    for (auto body : {
+             std::string("echo not-an-object-id"),
+             "echo " + std::string(40, 'A'),
+             "echo " + std::string(39, 'a'),
+             "printf '%s\\n%s\\n' " + std::string(40, 'a') + " " + std::string(40, 'b'),
+             std::string("exit 3"),
+         }) {
+        SCOPED_TRACE(body);
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = fakeResolver(body).string();
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev")), Error);
+    }
+}
 
 TEST_F(TectonixGitSourceTest, literals_and_builtins_path_use_git_addresses)
 {

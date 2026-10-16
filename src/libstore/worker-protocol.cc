@@ -81,7 +81,6 @@ WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig
 {
     requireGitSourceImport(conn.version);
     auto name = readString(conn.from, 256);
-    auto gitDir = readString(conn.from, 4096);
     auto encoded = readString(conn.from, 80);
     auto oid = Hash::parseAnyPrefixed(encoded);
     if (encoded != oid.to_string(HashFormat::Base16, true))
@@ -90,7 +89,7 @@ WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig
     if (repair > 1)
         throw Error("invalid Git source repair flag");
     ValidPathInfo::makeGitSource(store, name, oid);
-    return {.name = name, .source = {.gitDir = gitDir, .oid = oid}, .repair = bool(repair)};
+    return {.name = name, .source = {.oid = oid}, .repair = bool(repair)};
 }
 
 void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
@@ -98,10 +97,8 @@ void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
 {
     requireGitSourceImport(conn.version);
     ValidPathInfo::makeGitSource(store, request.name, request.source.oid);
-    if (request.source.gitDir.string().size() > 4096)
-        throw Error("Git source repository path is too long");
-    conn.to << request.name << request.source.gitDir.string() << request.source.oid.to_string(HashFormat::Base16, true)
-            << request.repair;
+    // Identity is the object ID alone; the daemon's helpers own object access.
+    conn.to << request.name << request.source.oid.to_string(HashFormat::Base16, true) << request.repair;
 }
 
 /* protocol-specific definitions */

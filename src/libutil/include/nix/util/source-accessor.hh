@@ -42,7 +42,9 @@ MakeError(NotARegularFile, SourceAccessorError);
  * An existing tree or blob in a Git object database. The hash algorithm is
  * carried by `oid`. Root blob mode is deliberately absent: executable files,
  * ordinary files and symlinks with the same bytes have the same object ID.
- * `gitDir` locates the object database; it is not part of content identity.
+ * `gitDir` optionally names a local object database for in-process users. It
+ * is empty when the ID came from a resolver, is not part of content identity,
+ * and is never sent to a daemon.
  */
 struct GitObjectSource
 {

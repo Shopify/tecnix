@@ -91,7 +91,30 @@ struct Settings : public Config
 
           Materialization requires a store with `addGitSource` support and a
           trusted daemon-configured materializer; clients cannot supply a helper.
-          Currently only read-only source path calculation is implemented.
+          Object identities come only from `git-source-object-resolver`; no local
+          Git object database is required.
+        )"};
+
+    Setting<std::string> gitSourceObjectResolver{
+        this,
+        "",
+        "git-source-object-resolver",
+        R"(
+          Absolute path of the executable that `git-source-imports` uses to
+          resolve source identities. Required in that mode. It is run directly as
+          `executable <commit> <path>`, where `path` is relative to the repository
+          root and empty for the root tree. Its cwd is the configured checkout, or
+          `/` when there is none, and stdin is empty. Git discovery variables
+          (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`) are
+          removed from its environment.
+
+          It must print exactly one full lowercase SHA-1 or SHA-256 blob or tree
+          ID, optionally followed by a newline, and fail for missing paths and
+          gitlinks. Tecnix trusts the result and never hashes the source. For
+          example, run `git rev-parse --verify --quiet "$1:$2"` in the checkout
+          and refuse IDs whose `git cat-file -t` is not `blob` or `tree`. A
+          worldtree checkout's `git` answers both without a local object
+          database.
         )"};
 
     Setting<bool> allowDirty{this, true, "allow-dirty", "Whether to allow dirty Git/Mercurial trees."};

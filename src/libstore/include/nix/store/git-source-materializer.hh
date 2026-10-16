@@ -24,8 +24,8 @@ struct GitSourceMaterializerSettings : Config
           reject objects other than trees or blobs. Standalone blobs are regular
           files, regardless of their original Git entry mode.
 
-          The PoC import RPC requires a trusted daemon client. A repository path
-          and object ID are not repository-level authorization.
+          The PoC import RPC requires a trusted daemon client. An object ID is
+          not repository-level authorization.
 
           Client overrides, including those of trusted clients, are ignored.
           Requires git-source-cleanup as well. The helper must create the
@@ -39,7 +39,8 @@ struct GitSourceMaterializerSettings : Config
         R"(
           Absolute daemon-owned executable for unmounting and deleting Git source
           materializations. Invoked directly as `executable destination`, with
-          empty stdin, cwd /, and only the configured GIT_DIR in its environment.
+          empty stdin, cwd /, and no environment except the optional
+          configured GIT_DIR.
 
           It must be idempotent, handle partial/absent destinations, stop any
           writers/detached workers, release mounts/resources, and return only
@@ -54,14 +55,12 @@ struct GitSourceMaterializerSettings : Config
         "",
         "git-source-materializer-git-dir",
         R"(
-          Absolute Git object database directory for the daemon's trusted Git
-          source materializer. Passed as GIT_DIR in a fresh environment, never
-          taken from a client request. The executable must arrange any runtime
-          dependencies it needs; the daemon's environment is not inherited.
-
-          For now the client repository must have the same normalized absolute
-          spelling. Cross-host repository identity negotiation is not supported.
-          Client overrides, including those of trusted clients, are ignored.
+          Optional absolute directory passed to the daemon's helpers as GIT_DIR.
+          Import requests carry only an object ID, never a repository, and Nix
+          never reads this directory itself. Helpers resolve objects from their
+          own trusted source (a Git object database, worldtree, etc.) and must
+          arrange their runtime dependencies; the daemon's environment is not
+          inherited. Client overrides, including trusted clients', are ignored.
         )"};
 
     /** Includes aliases and extra-* forms, before any client trust decision. */

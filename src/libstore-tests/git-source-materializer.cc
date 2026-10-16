@@ -139,6 +139,16 @@ TEST_F(GitSourceMaterializerTest, configuration_is_snapshotted_not_read_from_req
     EXPECT_EQ(readFile(root / "output"), expected);
 }
 
+TEST_F(GitSourceMaterializerTest, git_dir_is_optional_and_helpers_then_get_an_empty_environment)
+{
+    config.gitDir = "";
+    GitSourceMaterializer materializer(config);
+    materializer.materialize(source, root / "output");
+    EXPECT_EQ(readFile(root / "output"), source.oid.to_string(HashFormat::Base16, false) + "\n\n/\n0\n");
+    EXPECT_NO_THROW(materializer.cleanup(root / "output"));
+    EXPECT_FALSE(std::filesystem::exists(root / "output"));
+}
+
 TEST_F(GitSourceMaterializerTest, normalized_repository_spelling_and_sha256_objects)
 {
     source.gitDir /= ""; // libgit2 returns a trailing separator.
@@ -147,12 +157,14 @@ TEST_F(GitSourceMaterializerTest, normalized_repository_spelling_and_sha256_obje
     EXPECT_EQ(readFile(root / "output"), record());
 }
 
-TEST_F(GitSourceMaterializerTest, mismatched_repository_and_non_git_hashes_fail_before_execution)
+TEST_F(GitSourceMaterializerTest, client_repository_is_ignored_and_non_git_hashes_fail_before_execution)
 {
     GitSourceMaterializer materializer(config);
     auto other = source;
-    other.gitDir = "/client/repo.git";
-    EXPECT_THROW(materializer.materialize(other, root / "output"), Error);
+    other.gitDir = "/client/repo.git"; // Never sent by clients; never trusted.
+    materializer.materialize(other, root / "output");
+    EXPECT_EQ(readFile(root / "output"), record()); // Helper still sees the daemon's GIT_DIR.
+    std::filesystem::remove(root / "output");
     other = source;
     other.oid = Hash(HashAlgorithm::MD5);
     EXPECT_THROW(materializer.materialize(other, root / "output"), Error);

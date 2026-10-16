@@ -1,3 +1,4 @@
+#include "nix/util/forwarding-source-accessor.hh"
 #include "nix/expr/eval.hh"
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
@@ -697,6 +698,80 @@ static StorePath worldtreeMountAccessor(
 static StorePath getLegacyTectonixZoneFromCheckout(
     EvalState & state, std::string_view zonePath, const boost::unordered_flat_set<std::string> * dirtyFiles = nullptr);
 
+namespace {
+
+/** `next` rooted at `prefix`: lets a zone be mounted without a Git object database. */
+struct TecnixSubtreeAccessor : ForwardingSourceAccessor
+{
+    CanonPath prefix;
+
+    TecnixSubtreeAccessor(ref<SourceAccessor> next, CanonPath prefix)
+        : ForwardingSourceAccessor(std::move(next))
+        , prefix(std::move(prefix))
+    {
+    }
+
+    CanonPath map(const CanonPath & path) const
+    {
+        return prefix / path;
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        next->readFile(map(path), sink, sizeCallback);
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        return next->maybeLstat(map(path));
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        return next->readDirectory(map(path));
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        return next->readLink(map(path));
+    }
+
+    std::string showPath(const CanonPath & path) override
+    {
+        return next->showPath(map(path));
+    }
+
+    bool tracksEvalAccesses(const CanonPath & path) override
+    {
+        return next->tracksEvalAccesses(map(path));
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
+    {
+        auto [fingerprintPath, fingerprint] = next->getFingerprint(map(path));
+        if (!fingerprintPath.isWithin(prefix))
+            return {path, std::nullopt};
+        return {fingerprintPath.removePrefix(prefix), std::move(fingerprint)};
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        return next->getGitObject(map(path));
+    }
+
+    void recordEvalAccess(const CanonPath & path) override
+    {
+        next->recordEvalAccess(map(path));
+    }
+
+    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
+    {
+        return next->getPhysicalPath(map(path));
+    }
+};
+
+} // namespace
+
 StorePath getLegacyTectonixZoneStorePath(EvalState & state, std::string_view zonePath)
 {
     if (state.fetchSettings.gitSourceImports) {
@@ -705,7 +780,10 @@ StorePath getLegacyTectonixZoneStorePath(EvalState & state, std::string_view zon
         auto source = getTecnixRepoAccessor(state)->getGitObject(CanonPath(normalizeZonePath(zonePath)));
         if (!source)
             throw Error("zone '%s' has no raw Git object identity", zonePath);
-        auto accessor = getWorldRepo(state)->getAccessor(source->oid, {}, "zone");
+        // Read through the Tecnix accessor rather than a local object database,
+        // keeping its dirty guards and access recording for every zone read.
+        auto accessor =
+            make_ref<TecnixSubtreeAccessor>(getTecnixRepoAccessor(state), CanonPath(normalizeZonePath(zonePath)));
         return worldtreeMountAccessor(state, source->oid, zonePath, accessor);
     }
     // A worldtree sandbox has two source regimes but only one filesystem accessor:
