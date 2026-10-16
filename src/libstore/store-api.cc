@@ -67,14 +67,16 @@ StoreConfig::StoreConfig(const Params & params)
 
 bool StoreDirConfig::isInStore(std::string_view path) const
 {
-    return isInDir(path, storeDir);
+    // Git source paths (`<gitSourceDir>/<oid>-nixgit`) are store objects too.
+    return isInDir(path, storeDir) || isInDir(path, gitSourceDir());
 }
 
 std::pair<StorePath, CanonPath> StoreDirConfig::toStorePath(std::string_view path) const
 {
     if (!isInStore(path))
         throw Error("path '%1%' is not in the Nix store", path);
-    auto slash = path.find('/', storeDir.size() + 1);
+    auto dirSize = isInDir(path, storeDir) ? storeDir.size() : gitSourceDir().size();
+    auto slash = path.find('/', dirSize + 1);
     if (slash == std::string::npos)
         return {parseStorePath(path), CanonPath::root};
     else
