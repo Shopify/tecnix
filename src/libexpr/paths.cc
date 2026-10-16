@@ -31,9 +31,14 @@ StorePath EvalState::devirtualize(const StorePath & path, StringMap * rewrites)
             SourcePath{ref(mount)},
             settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
             path.name());
-        assert(storePath.name() == path.name());
-        if (rewrites)
-            rewrites->emplace(path.hashPart(), storePath.hashPart());
+        assert(storePath.isGit() || storePath.name() == path.name());
+        if (rewrites) {
+            if (storePath.isGit())
+                // Different directory and name: rewrite the whole printed path.
+                rewrites->emplace(store->printStorePath(path), store->printStorePath(storePath));
+            else
+                rewrites->emplace(path.hashPart(), storePath.hashPart());
+        }
         return storePath;
     } else
         return path;

@@ -81,6 +81,7 @@ WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig
 {
     requireGitSourceImport(conn.version);
     auto name = readString(conn.from, 256);
+    checkName(name);
     auto encoded = readString(conn.from, 80);
     auto oid = Hash::parseAnyPrefixed(encoded);
     if (encoded != oid.to_string(HashFormat::Base16, true))
@@ -96,6 +97,7 @@ void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
     const StoreDirConfig & store, WriteConn conn, const GitSourceRequest & request)
 {
     requireGitSourceImport(conn.version);
+    checkName(request.name);
     ValidPathInfo::makeGitSource(store, request.name, request.source.oid);
     // Identity is the object ID alone; the daemon's helpers own object access.
     conn.to << request.name << request.source.oid.to_string(HashFormat::Base16, true) << request.repair;

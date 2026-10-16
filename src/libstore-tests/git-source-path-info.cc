@@ -187,6 +187,10 @@ TEST_F(GitSourcePathInfoTest, gitSourcePathsLiveBesideTheStore)
     EXPECT_EQ(store.parseStorePath(printed), path);
     EXPECT_EQ(store.maybeParseStorePath(printed), path);
     EXPECT_EQ(StorePath::parseGitBaseName(hex + "-nixgit"), path);
+    // String context and JSON carry base names; the kind must survive.
+    EXPECT_EQ(StorePath::fromBaseName(path.to_string()), path);
+    EXPECT_FALSE(StorePath::fromBaseName(StorePath::dummy.to_string()).isGit());
+    EXPECT_FALSE(StorePath::fromBaseName("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-x-nixgit").isGit());
     auto sha256 = StorePath::fromGitObject(hashString(HashAlgorithm::SHA256, "object"));
     EXPECT_EQ(sha256.hashPart().size(), 64u);
     EXPECT_NE(sha256, path);

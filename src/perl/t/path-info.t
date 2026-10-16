@@ -15,9 +15,9 @@ local $ENV{XDG_CACHE_HOME} = "$root/cache";
 my $store = new Nix::Store("local?root=$root&store=/nix/store");
 
 # Seed metadata fixtures directly: these queries must not read source contents.
-# The Git path is the Git CA address of the empty blob, named "git-only".
+# Git sources live beside the store: /nix/git/<object ID>-nixgit (here the empty blob).
 my $ordinary = "/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-nar-backed";
-my $git = "/nix/store/ipn3i3jaqpjgv9nxvf08jqa2wqd60ygz-git-only";
+my $git = "/nix/git/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391-nixgit";
 my $oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 my $narHex = hashString("sha256", 0, "ordinary NAR metadata fixture");
 my $narBase32 = convertHash("sha256", $narHex, 1);

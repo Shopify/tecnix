@@ -117,33 +117,32 @@ TEST_F(GitSourceStoreMetadataTest, doesNotDiscardKnownNarMetadata)
     auto ordinary = git;
     ordinary.narHash = hashString(HashAlgorithm::SHA256, "real NAR");
     ordinary.narSize = 100;
-    store.registerValidPath(ordinary);
-    EXPECT_THROW(store.registerValidPath(git), Error);
-    EXPECT_EQ(store.queryPathInfo(git.path)->narHash, ordinary.narHash);
+    // A Git source path can never be NAR-backed, so no NAR metadata to lose.
+    EXPECT_THROW(store.registerValidPath(ordinary), Error);
+    store.registerValidPath(git);
+    EXPECT_FALSE(store.queryPathInfo(git.path)->narHash);
 }
 
-TEST_F(GitSourceStoreMetadataTest, gitOnlyEntryEvictsLegacyDiskCacheRow)
+TEST_F(GitSourceStoreMetadataTest, gitOnlyEntriesAreNotCachedInTheNarInfoDiskCache)
 {
     std::string storeDir = "/nix/store";
     StoreDirConfig store{storeDir};
     auto git = std::make_shared<ValidPathInfo>(gitInfo(store));
-    auto ordinary = std::make_shared<NarInfo>(*git);
+    auto narHash = hashString(HashAlgorithm::SHA256, "real NAR");
+    auto ordinary = std::make_shared<NarInfo>(store, store.makeStorePath("source", narHash, "ordinary"), narHash);
     ordinary->url = "nar/fixture.nar";
     ordinary->compression = "none";
-    ordinary->narHash = hashString(HashAlgorithm::SHA256, "real NAR");
     ordinary->narSize = 100;
     auto cache =
         NarInfoDiskCache::getTest(settings.getNarInfoDiskCacheSettings(), {.useWAL = false}, root / "cache.sqlite");
     std::string uri = "https://cache.invalid";
-    auto hashPart = std::string(git->path.hashPart());
     cache->createCache(uri, storeDir, {});
+    cache->upsertNarInfo(uri, std::string(git->path.hashPart()), git);
+    EXPECT_EQ(cache->lookupNarInfo(uri, std::string(git->path.hashPart())).first, NarInfoDiskCache::oUnknown);
+    // Normal records are still cached.
+    auto hashPart = std::string(ordinary->path.hashPart());
     cache->upsertNarInfo(uri, hashPart, ordinary);
-    EXPECT_EQ(cache->lookupNarInfo(uri, hashPart).first, NarInfoDiskCache::oValid);
-    cache->upsertNarInfo(uri, hashPart, git);
-    EXPECT_EQ(cache->lookupNarInfo(uri, hashPart).first, NarInfoDiskCache::oUnknown);
-    // Normal records can still be cached afterwards.
-    cache->upsertNarInfo(uri, hashPart, ordinary);
-    EXPECT_EQ(cache->lookupNarInfo(uri, hashPart).second->requireNarHash(), ordinary->requireNarHash());
+    EXPECT_EQ(cache->lookupNarInfo(uri, hashPart).second->requireNarHash(), narHash);
 }
 
 } // namespace nix

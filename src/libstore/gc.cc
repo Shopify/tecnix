@@ -719,6 +719,7 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                         // Outside the store directory: delegate to the helper.
                         uint64_t bytesFreed = 0;
                         deleteStorePath(toRealPath(path), bytesFreed, true);
+                        results.paths.insert(printStorePath(path));
                     } else
                         deleteFromStore(path.to_string(), true);
                     referrersCache.erase(path);

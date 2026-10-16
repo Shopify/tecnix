@@ -85,6 +85,13 @@ StorePath StorePath::parseGitBaseName(std::string_view baseName)
     return StorePath(GitTag{}, std::string(baseName));
 }
 
+StorePath StorePath::fromBaseName(std::string_view baseName)
+{
+    if (baseName.ends_with(gitSuffix) && baseName.size() > HashLen && baseName[HashLen] != '-')
+        return parseGitBaseName(baseName);
+    return StorePath(baseName);
+}
+
 bool StorePath::isDerivation() const noexcept
 {
     return hasSuffix(name(), drvExtension);
@@ -111,7 +118,7 @@ using namespace nix;
 
 StorePath adl_serializer<StorePath>::from_json(const json & json)
 {
-    return StorePath{getString(json)};
+    return StorePath::fromBaseName(getString(json));
 }
 
 void adl_serializer<StorePath>::to_json(json & json, const StorePath & storePath)

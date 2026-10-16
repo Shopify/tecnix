@@ -52,6 +52,12 @@ public:
     /** Parse `<40|64 lowercase hex>-nixgit` as a Git source path. */
     static StorePath parseGitBaseName(std::string_view baseName);
 
+    /**
+     * Parse a base name of either kind. Unambiguous: a store base name has
+     * `-` at index `HashLen`, a Git source base name is hex there.
+     */
+    static StorePath fromBaseName(std::string_view baseName);
+
     bool isGit() const noexcept
     {
         return git;
