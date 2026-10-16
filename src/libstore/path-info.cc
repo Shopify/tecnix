@@ -72,7 +72,8 @@ void UnkeyedValidPathInfo::setDatabaseHash(std::string_view encoded)
 ValidPathInfo ValidPathInfo::makeGitSource(const StoreDirConfig & store, std::string_view name, const Hash & oid)
 {
     auto ca = ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, oid, {});
-    ValidPathInfo info{store.makeFixedOutputPathFromCA(name, ca), UnkeyedValidPathInfo{store, std::nullopt}};
+    // `name` is not part of a Git source path: `/nix/git/<oid>-nixgit`.
+    ValidPathInfo info{StorePath::fromGitObject(oid), UnkeyedValidPathInfo{store, std::nullopt}};
     info.ca = ContentAddress{.method = ContentAddressMethod::Raw::Git, .hash = oid};
     info.validateGitSource(store);
     return info;
@@ -81,7 +82,7 @@ ValidPathInfo ValidPathInfo::makeGitSource(const StoreDirConfig & store, std::st
 void ValidPathInfo::validateGitSource(const StoreDirConfig & store) const
 {
     requireGitSourceHash();
-    if (path.isDerivation() || storeDir != store.storeDir || !isContentAddressed(store))
+    if (!path.isGit() || storeDir != store.storeDir || !isContentAddressed(store))
         throw Error("Git-only source metadata does not match store path '%s'", store.printStorePath(path));
 }
 
@@ -162,6 +163,10 @@ std::optional<ContentAddressWithReferences> ValidPathInfo::contentAddressWithRef
 
 bool ValidPathInfo::isContentAddressed(const StoreDirConfig & store) const
 {
+    if (path.isGit())
+        return ca && ca->method == ContentAddressMethod::Raw::Git && references.empty()
+               && path == StorePath::fromGitObject(ca->hash);
+
     auto fullCaOpt = contentAddressWithReferences();
 
     if (!fullCaOpt)

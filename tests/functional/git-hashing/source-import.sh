@@ -89,6 +89,8 @@ import_path() {
 # Trusted clients also cannot override either executable.
 blob=$(import_path source/blob --option git-source-materializer /must-not-run --option git-source-cleanup /must-not-run)
 grep -qxF "$revision:source/blob" "$repo/.git/resolutions"
+# Git sources live beside the store, named by object ID only.
+[[ $blob == "$(dirname "$NIX_STORE_DIR")/git/$blobOid-nixgit" ]]
 [[ $(cat "$blob") == hello ]]
 [[ ! -x "$blob" ]] # Raw standalone blob identity has no executable bit.
 [[ $(cat "$repo/.git/materializations") == "$blobOid" ]]
@@ -98,6 +100,13 @@ grep -qxF "$revision:source/blob" "$repo/.git/resolutions"
 [[ $(sqlite3 "$NIX_STATE_DIR/db/db.sqlite" "select narSize is null from ValidPaths where path = '$blob'") == 1 ]]
 [[ -z $(nix-store -q --references "$blob") ]]
 expect 1 nix-store -q --hash "$blob"
+# The record survives a lost output (e.g. a mount after reboot): Nix calls the
+# materializer again, and only because the path is absent.
+rm "$blob"
+[[ $(import_path source/blob) == "$blob" ]]
+[[ $(grep -cFx "$blobOid" "$repo/.git/materializations") == 2 ]]
+[[ $(import_path source/blob) == "$blob" ]]
+[[ $(grep -cFx "$blobOid" "$repo/.git/materializations") == 2 ]]
 
 # Trees preserve their Git entry modes; querying a tagged record uses the
 # negotiated protocol, including after daemon restart.

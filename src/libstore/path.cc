@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
 #include "nix/store/store-dir-config.hh"
+#include "nix/util/hash.hh"
 #include "nix/util/json-utils.hh"
 
 namespace nix {
@@ -57,6 +59,30 @@ StorePath::StorePath(const Hash & hash, std::string_view _name)
     : baseName((hash.to_string(HashFormat::Nix32, false) + "-").append(std::string(_name)))
 {
     checkPathName(baseName, name());
+}
+
+StorePath::StorePath(GitTag, std::string baseName)
+    : baseName(std::move(baseName))
+    , git(true)
+{
+}
+
+StorePath StorePath::fromGitObject(const Hash & oid)
+{
+    if (oid.algo != HashAlgorithm::SHA1 && oid.algo != HashAlgorithm::SHA256)
+        throw BadStorePath("Git source paths require a SHA-1 or SHA-256 object ID");
+    return StorePath(GitTag{}, oid.to_string(HashFormat::Base16, false) + std::string(gitSuffix));
+}
+
+StorePath StorePath::parseGitBaseName(std::string_view baseName)
+{
+    if (!baseName.ends_with(gitSuffix))
+        throw BadStorePath("'%s' is not a Git source path: missing '%s' suffix", baseName, gitSuffix);
+    auto oid = baseName.substr(0, baseName.size() - gitSuffix.size());
+    if ((oid.size() != 40 && oid.size() != 64)
+        || !std::ranges::all_of(oid, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+        throw BadStorePath("'%s' is not a Git source path: expected a full lowercase hex object ID", baseName);
+    return StorePath(GitTag{}, std::string(baseName));
 }
 
 bool StorePath::isDerivation() const noexcept

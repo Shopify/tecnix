@@ -715,7 +715,12 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 try {
                     prepareGitSourceDeletion(path);
                     invalidatePathChecked(path);
-                    deleteFromStore(path.to_string(), true);
+                    if (path.isGit()) {
+                        // Outside the store directory: delegate to the helper.
+                        uint64_t bytesFreed = 0;
+                        deleteStorePath(toRealPath(path), bytesFreed, true);
+                    } else
+                        deleteFromStore(path.to_string(), true);
                     referrersCache.erase(path);
                 } catch (PathInUse & e) {
                     // If we end up here, it's likely a new occurrence
@@ -752,7 +757,9 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
             if (pathExists(gitSourceStateDir))
                 for (auto & entry : std::filesystem::directory_iterator(gitSourceStateDir)) {
                     checkInterrupt();
-                    auto path = parseStorePath(storeDir + "/" + entry.path().filename().string());
+                    auto name = entry.path().filename().string();
+                    auto path = name.ends_with(StorePath::gitSuffix) ? StorePath::parseGitBaseName(name)
+                                                                     : parseStorePath(storeDir + "/" + name);
                     deleteReferrersClosure(path);
                 }
 

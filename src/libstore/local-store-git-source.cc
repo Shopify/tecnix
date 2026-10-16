@@ -71,6 +71,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     gitSourceMaterializer->validateSource(source); // Also enforced on cache hits.
     auto info = ValidPathInfo::makeGitSource(*this, name, source.oid);
     auto realPath = toRealPath(info.path);
+    createDirs(realPath.parent_path());
 
     addTempRoot(info.path); // Before the lock: cooperate with an active GC.
     PathLocks lock({realPath});
@@ -78,14 +79,26 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     invalidatePathInfoCacheFor(info.path);
     auto existing = maybeQueryPathInfo(info.path);
     if (existing) {
-        if (existing->ca != info.ca || !existing->references.empty())
-            throw Error("existing store path does not match the requested Git object");
-        // Legacy Git-CA paths may preserve a standalone blob's root mode.
-        // They were not produced under this helper contract. Do not adopt or
-        // mutate them; use an isolated store rather than changing their meaning.
-        if (existing->narHash)
-            throw Unsupported("Git source import cannot adopt or replace an existing NAR-backed path");
+        if (existing->ca != info.ca || !existing->references.empty() || existing->narHash)
+            throw Error("existing Git source record does not match the requested Git object");
         if (!repair) {
+            // The record outlives the helper's output (e.g. a mount lost on
+            // reboot). Only call the materializer when the path is absent.
+            if (!GitSourceMaterializer::destinationExists(realPath)) {
+                markGitSource(info.path); // Normally already present.
+                try {
+                    gitSourceMaterializer->materialize(source, realPath);
+                } catch (...) {
+                    auto failure = std::current_exception();
+                    try {
+                        // Remove partial output; the record and marker stay.
+                        gitSourceMaterializer->cleanup(realPath);
+                    } catch (std::exception & cleanupError) {
+                        warn("Git source cleanup failed for '%s': %s", realPath.string(), cleanupError.what());
+                    }
+                    std::rethrow_exception(failure);
+                }
+            }
             GitSourceMaterializer::checkReady(realPath);
             return info.path;
         }

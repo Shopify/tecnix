@@ -165,7 +165,40 @@ TEST_F(GitSourcePathInfoTest, validatesStorePathAndStoreDirectory)
     info = gitInfo();
     info.storeDir = "/other/store";
     EXPECT_THROW(info.validateGitSource(store), Error);
-    EXPECT_THROW(ValidPathInfo::makeGitSource(store, "source.drv", info.ca->hash), Error);
+    // The name is not part of a Git source path; only the object ID is.
+    EXPECT_EQ(ValidPathInfo::makeGitSource(store, "source.drv", info.ca->hash).path, info.path);
+    info = gitInfo();
+    info.path = StorePath::dummy; // A /nix/store path cannot hold a Git-only record.
+    EXPECT_THROW(info.validateGitSource(store), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, gitSourcePathsLiveBesideTheStore)
+{
+    auto oid = hashString(HashAlgorithm::SHA1, "object");
+    auto hex = oid.to_string(HashFormat::Base16, false);
+    auto path = StorePath::fromGitObject(oid);
+    EXPECT_TRUE(path.isGit());
+    EXPECT_EQ(path.name(), "nixgit");
+    EXPECT_EQ(path.hashPart(), hex);
+    EXPECT_FALSE(path.isDerivation());
+    EXPECT_EQ(store.gitSourceDir(), "/nix/git");
+    auto printed = store.printStorePath(path);
+    EXPECT_EQ(printed, "/nix/git/" + hex + "-nixgit");
+    EXPECT_EQ(store.parseStorePath(printed), path);
+    EXPECT_EQ(store.maybeParseStorePath(printed), path);
+    EXPECT_EQ(StorePath::parseGitBaseName(hex + "-nixgit"), path);
+    auto sha256 = StorePath::fromGitObject(hashString(HashAlgorithm::SHA256, "object"));
+    EXPECT_EQ(sha256.hashPart().size(), 64u);
+    EXPECT_NE(sha256, path);
+    EXPECT_THROW(StorePath::fromGitObject(hashString(HashAlgorithm::MD5, "object")), BadStorePath);
+    for (auto bad : {"/nix/git/" + hex, "/nix/git/" + hex.substr(1) + "-nixgit", "/nix/git/" + hex + "-other"})
+        EXPECT_FALSE(store.maybeParseStorePath(bad)) << bad;
+    std::string upper = hex;
+    for (auto & c : upper)
+        c = std::toupper(c);
+    EXPECT_FALSE(store.maybeParseStorePath("/nix/git/" + upper + "-nixgit"));
+    EXPECT_FALSE(store.maybeParseStorePath("/elsewhere/" + hex + "-nixgit"));
+    EXPECT_FALSE(StorePath::dummy.isGit());
 }
 
 TEST_F(GitSourcePathInfoTest, rejectsNarDependentRepresentations)

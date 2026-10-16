@@ -190,8 +190,7 @@ public:
 TEST_F(GitSourceImportTest, dryRun_uses_only_the_object_id_and_name)
 {
     auto source = make_ref<IdentityAccessor>();
-    auto expected = store->makeFixedOutputPathFromCA(
-        "input", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->object.oid, {}));
+    auto expected = StorePath::fromGitObject(source->object.oid);
     for (int i = 0; i < 2; ++i)
         EXPECT_EQ(fetchToStore(settings, *store, {source, CanonPath("dir")}, FetchMode::DryRun, "input"), expected);
     // No source-to-NAR cache or fingerprint path; identity is consulted on

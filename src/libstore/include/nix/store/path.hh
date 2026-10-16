@@ -29,8 +29,33 @@ void checkName(std::string_view name);
 class StorePath
 {
     std::string baseName;
+    /**
+     * Git source paths live in the Git source directory (the store
+     * directory's sibling `git`, e.g. `/nix/git`), not in the store. Their
+     * base name is `<hex object ID>-nixgit`. The kind is explicit and never
+     * inferred from a base name.
+     */
+    bool git = false;
+
+    struct GitTag
+    {};
+
+    StorePath(GitTag, std::string baseName);
 
 public:
+
+    constexpr static std::string_view gitSuffix = "-nixgit";
+
+    /** The Git source path of a SHA-1/SHA-256 blob or tree ID. */
+    static StorePath fromGitObject(const Hash & oid);
+
+    /** Parse `<40|64 lowercase hex>-nixgit` as a Git source path. */
+    static StorePath parseGitBaseName(std::string_view baseName);
+
+    bool isGit() const noexcept
+    {
+        return git;
+    }
 
     /**
      * Size of the hash part of store paths, in base-32 characters.
@@ -67,12 +92,13 @@ public:
 
     std::string_view name() const
     {
-        return std::string_view(baseName).substr(HashLen + 1);
+        return git ? gitSuffix.substr(1) : std::string_view(baseName).substr(HashLen + 1);
     }
 
+    /** For Git source paths, the hex object ID. */
     std::string_view hashPart() const
     {
-        return std::string_view(baseName).substr(0, HashLen);
+        return std::string_view(baseName).substr(0, git ? baseName.size() - gitSuffix.size() : HashLen);
     }
 
     static StorePath dummy;

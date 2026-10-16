@@ -3,6 +3,8 @@
 
 #include "nix/store/local-store.hh"
 #include "nix/store/gc-store.hh"
+#include "nix/store/globals.hh"
+#include "nix/store/sqlite.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/processes.hh"
@@ -266,20 +268,34 @@ TEST_F(GitSourceImportTest, garbageCollectionRetriesMarkerWithoutDestination)
     EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
 }
 
-TEST_F(GitSourceImportTest, existingNarBackedPathIsNotAdoptedOrMutated)
+TEST_F(GitSourceImportTest, gitSourcePathsCannotCarryNarMetadata)
 {
     auto store = open();
     auto info = ValidPathInfo::makeGitSource(*store, "source", source.oid);
     info.narHash = hashString(HashAlgorithm::SHA256, "legacy NAR");
     info.narSize = 100;
-    writeFile(store->toRealPath(info.path), "legacy contents and mode");
-    store->registerValidPath(info);
-    EXPECT_THROW(store->addGitSource("source", source), Unsupported);
-    EXPECT_THROW(store->addGitSource("source", source, Repair), Unsupported);
-    EXPECT_EQ(store->queryPathInfo(info.path)->narHash, info.narHash);
-    EXPECT_EQ(readFile(store->toRealPath(info.path)), "legacy contents and mode");
-    EXPECT_FALSE(pathExists(source.gitDir / "calls"));
-    EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+    EXPECT_THROW(store->registerValidPath(info), Error);
+    EXPECT_FALSE(store->isValidPathUncached(info.path));
+}
+
+TEST_F(GitSourceImportTest, recordsLiveBesideTheStoreAndMaterializeOnlyWhenAbsent)
+{
+    auto store = open();
+    auto path = store->addGitSource("source", source);
+    EXPECT_TRUE(path.isGit());
+    EXPECT_EQ(store->printStorePath(path), "/nix/git/" + source.oid.to_string(HashFormat::Base16, false) + "-nixgit");
+    EXPECT_EQ(store->toRealPath(path).parent_path(), root / "store-root" / "nix" / "git");
+    EXPECT_EQ(store->addGitSource("source", source), path); // Present: no helper call.
+    EXPECT_EQ(readFile(source.gitDir / "calls"), "call\n");
+    std::filesystem::remove(store->toRealPath(path)); // E.g. a mount lost on reboot.
+    EXPECT_EQ(store->addGitSource("source", source), path);
+    EXPECT_EQ(readFile(source.gitDir / "calls"), "call\ncall\n");
+    EXPECT_TRUE(store->isValidPathUncached(path));
+    SQLite db(store->dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL});
+    SQLiteStmt query(db, "select count(*) from ValidPaths where path = ?");
+    auto row(query.use().apply(store->printStorePath(path)));
+    ASSERT_TRUE(row.next());
+    EXPECT_EQ(row.getInt(0), 1);
 }
 #endif
 

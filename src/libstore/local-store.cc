@@ -159,6 +159,8 @@ LocalStore::LocalStore(ref<const Config> config)
     const auto & gcSettings = localSettings.getGCSettings();
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
+    if (gitSourceMaterializer && !config->readOnly)
+        createDirs(getRealGitSourceDir());
 
     for (auto & perUserDir : {profilesDir / "per-user", gcRootsDir / "per-user"}) {
         createDirs(perUserDir);
@@ -415,8 +417,13 @@ AutoCloseFD LocalStore::openGCLock()
 
 void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath)
 {
-    if (auto storePath = maybeParseStorePath(storeDir + "/" + path.filename().string());
-        storePath && hasGitSourceMarker(*storePath)) {
+    auto name = path.filename().string();
+    auto storePath = name.ends_with(StorePath::gitSuffix) && path.parent_path() == getRealGitSourceDir()
+                         ? std::optional(StorePath::parseGitBaseName(name))
+                         : maybeParseStorePath(storeDir + "/" + name);
+    if (storePath && storePath->isGit() && !hasGitSourceMarker(*storePath))
+        throw Error("refusing to delete unmanaged Git source path '%s'", path.string());
+    if (storePath && hasGitSourceMarker(*storePath)) {
         if (path != toRealPath(*storePath))
             throw Error("refusing Git source cleanup outside its store destination");
         PathLocks lock({path});
@@ -963,6 +970,8 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         StorePathSet paths;
 
         for (auto & [_, i] : infos) {
+            if (i.narHash && i.path.isGit())
+                throw Error("Git source path '%s' cannot carry NAR metadata", printStorePath(i.path));
             if (i.narHash)
                 assert(i.narHash->algo == HashAlgorithm::SHA256);
             else
@@ -1063,7 +1072,7 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
 
     auto realPath = toRealPath(info.path);
 
-    if (hasGitSourceMarker(info.path))
+    if (info.path.isGit() || hasGitSourceMarker(info.path))
         throw Unsupported("cannot overwrite helper-owned Git source through NAR ingestion");
     // TODO: make repair more safe: write to a temporary location first before renaming/deleting.
     deletePath(realPath);
@@ -1252,7 +1261,7 @@ void LocalStore::addMultipleToStore(
             continue;
         }
 
-        if (hasGitSourceMarker(info.path))
+        if (info.path.isGit() || hasGitSourceMarker(info.path))
             throw Unsupported("cannot reuse or overwrite helper-owned Git source through NAR ingestion");
         info.ultimate = false;
         toWrite.push_back(item);

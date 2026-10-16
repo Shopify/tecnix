@@ -96,7 +96,7 @@ ref<SourceAccessor> LocalFSStore::getFSAccessor(bool requireValidPath)
 
 std::shared_ptr<SourceAccessor> LocalFSStore::getFSAccessor(const StorePath & path, bool requireValidPath)
 {
-    auto absPath = std::filesystem::path{config.realStoreDir.get()} / path.to_string();
+    auto absPath = toRealPath(path);
     if (requireValidPath) {
         /* Only return non-null if the store object is a fully-valid
            member of the store. */

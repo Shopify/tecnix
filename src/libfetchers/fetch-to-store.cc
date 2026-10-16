@@ -161,8 +161,7 @@ StorePath fetchToStore(
             throw Error("source path '%s' has no raw Git object identity; refusing to hash or copy it", path);
         if (mode == FetchMode::Copy)
             return store.addGitSource(name, *source, repair);
-        return store.makeFixedOutputPathFromCA(
-            name, ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {}));
+        return StorePath::fromGitObject(source->oid);
     }
     return fetchToStore2(settings, store, path, mode, name, method, filter, repair).first;
 }

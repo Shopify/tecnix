@@ -358,15 +358,13 @@ TEST_F(TectonixGitSourceTest, literals_and_builtins_path_use_git_addresses)
     auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
     auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev/zone.nix"));
     ASSERT_TRUE(source);
-    auto expected = ctx->store->printStorePath(ctx->store->makeFixedOutputPathFromCA(
-        "zone.nix", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {})));
+    auto expected = ctx->store->printStorePath(StorePath::fromGitObject(source->oid));
     EXPECT_EQ(ctx->eval("\"${./zone.nix}\"", base).string_view(), expected);
     EXPECT_EQ(ctx->eval("builtins.path { path = ./zone.nix; }", base).string_view(), expected);
     EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ }");
     auto dirSource = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
     ASSERT_TRUE(dirSource);
-    auto dirExpected = ctx->store->printStorePath(ctx->store->makeFixedOutputPathFromCA(
-        "dev", ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, dirSource->oid, {})));
+    auto dirExpected = ctx->store->printStorePath(StorePath::fromGitObject(dirSource->oid));
     EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), dirExpected);
 }
 
@@ -447,8 +445,7 @@ TEST_F(TectonixGitSourceTest, lazy_zone_devirtualization_uses_the_shared_git_dis
     auto mounted = getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev");
     auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
     ASSERT_TRUE(source);
-    auto expected = ctx->store->makeFixedOutputPathFromCA(
-        mounted.name(), ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, source->oid, {}));
+    auto expected = StorePath::fromGitObject(source->oid);
     EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
     EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
     ctx->readOnlyMode = false;
