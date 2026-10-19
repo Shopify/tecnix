@@ -113,10 +113,12 @@ rm "$blob"
 tree=$(import_path source)
 [[ -x "$tree/blob" && -L "$tree/link" ]]
 [[ $(tail -n 1 "$repo/.git/materializations") == "$treeOid" ]]
+# A restart must not re-materialize a present, recorded source.
+materializations=$(wc -l < "$repo/.git/materializations")
 killDaemon
 startDaemon
 [[ $(import_path source/blob) == "$blob" ]]
-[[ $(wc -l < "$repo/.git/materializations") -eq 2 ]]
+[[ $(wc -l < "$repo/.git/materializations") -eq $materializations ]]
 
 nix-store --delete "$blob" "$tree"
 [[ ! -e "$blob" && ! -e "$tree" ]]
