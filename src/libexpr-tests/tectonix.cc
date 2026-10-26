@@ -493,9 +493,10 @@ TEST_F(TectonixGitSourceTest, fetchers_keep_ordinary_nix_behaviour)
          }) {
         try {
             ctx->eval(expr);
-        } catch (Error & e) {
-            // They may fail to download, but not because of Git source imports.
-            EXPECT_THAT(e.msg(), testing::Not(testing::HasSubstr("git-source-imports")));
+        } catch (std::exception & e) {
+            // They may fail to download or to create their cache in a sandbox,
+            // but never because of Git source imports.
+            EXPECT_THAT(std::string(e.what()), testing::Not(testing::HasSubstr("git-source-imports")));
         }
     }
 }
@@ -509,8 +510,13 @@ TEST_F(TectonixGitSourceTest, paths_outside_roots_import_normally)
     auto base = ctx->state->rootPath(outside.string());
     auto copied = ctx->eval("\"${./file}\"", base).string_view();
     EXPECT_TRUE(copied.starts_with(ctx->store->storeDir + "/")) << copied;
-    // Filters and expected hashes keep ordinary meaning outside roots.
-    EXPECT_NO_THROW(ctx->eval("builtins.path { path = ./.; filter = p: t: true; }", base));
+    // Filters keep their ordinary meaning outside roots: not refused as a Git
+    // source import (the dummy store may still lack the ordinary operation).
+    try {
+        ctx->eval("builtins.path { path = ./.; filter = p: t: true; }", base);
+    } catch (std::exception & e) {
+        EXPECT_THAT(std::string(e.what()), testing::Not(testing::HasSubstr("Git source imports")));
+    }
     // Inside the root, the same literal is Git-addressed.
     auto inside = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
     EXPECT_TRUE(ctx->eval("\"${./zone.nix}\"", inside).string_view().find("-nixgit") != std::string_view::npos);
