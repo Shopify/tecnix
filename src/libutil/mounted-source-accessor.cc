@@ -112,6 +112,12 @@ struct MountedSourceAccessorImpl : MountedSourceAccessor
         return accessor->getFingerprint(subpath);
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        auto [accessor, subpath] = resolve(path);
+        return accessor->getSourceLocation(subpath);
+    }
+
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
     {
         // A nested mount changes the selected subtree. Its underlying Git

@@ -281,6 +281,15 @@ struct TecnixSourceAccessor : SourceAccessor
     bool rejectDirtyReads;
     /** Git-source-imports identity source; empty outside that mode. */
     std::function<GitObjectSource(const CanonPath &)> resolveGitObject;
+    /** Checkout or Worldtree revision root, for `git-source-roots` matching. */
+    std::optional<std::filesystem::path> location;
+
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        if (!location)
+            return std::nullopt;
+        return path.isRoot() ? *location : *location / std::string(path.rel());
+    }
 
     TecnixSourceAccessor(
         ref<SourceAccessor> clean,
@@ -887,6 +896,10 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
             auto cwd = isTectonixSourceAvailable(state) ? state.settings.tectonixCheckoutPath.get() : std::string("/");
             auto cache = std::make_shared<Sync<std::map<std::string, Hash, std::less<>>>>();
             auto & accessor = dynamic_cast<TecnixSourceAccessor &>(**tecnixData(state)->tecnixRepoAccessor);
+            if (isTectonixSourceAvailable(state))
+                accessor.location = std::filesystem::path(state.settings.tectonixCheckoutPath.get());
+            else if (!state.settings.tectonixWorldtreeSocket.get().empty())
+                accessor.location = tecnixWorldtreeRevisionRoot(state.settings);
             accessor.resolveGitObject = [resolver, sha, cwd, cache](const CanonPath & path) {
                 if (auto hit = get(*cache->lock(), path.rel()))
                     return GitObjectSource{.oid = *hit};

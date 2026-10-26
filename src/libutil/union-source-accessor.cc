@@ -109,6 +109,14 @@ struct UnionSourceAccessor : SourceAccessor
         return {path, std::nullopt};
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        for (auto & accessor : accessors)
+            if (accessor->maybeLstat(path))
+                return accessor->getSourceLocation(path);
+        return std::nullopt;
+    }
+
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
     {
         std::shared_ptr<SourceAccessor> selected;

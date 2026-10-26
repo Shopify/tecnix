@@ -163,6 +163,7 @@ public:
                                         << "' rev-parse --verify --quiet \"$1:$2\"\n";
                 std::filesystem::permissions(resolver, std::filesystem::perms::owner_all);
                 fetchSettings.gitSourceObjectResolver = resolver.string();
+                fetchSettings.gitSourceRoots = Strings{repoPath.string()};
             }
             evalSettings.nixPath = {};
             evalSettings.tectonixGitDir = (repoPath / ".git").string();
@@ -482,7 +483,7 @@ TEST_F(TectonixGitSourceTest, ordinary_attribute_caches_do_not_persist_git_mode_
     EXPECT_EQ(loads, 2);
 }
 
-TEST_F(TectonixGitSourceTest, external_fetchers_fail_before_fetching)
+TEST_F(TectonixGitSourceTest, fetchers_keep_ordinary_nix_behaviour)
 {
     auto ctx = gitContext();
     for (auto expr : {
@@ -492,11 +493,27 @@ TEST_F(TectonixGitSourceTest, external_fetchers_fail_before_fetching)
          }) {
         try {
             ctx->eval(expr);
-            FAIL() << "accepted an external fetch";
         } catch (Error & e) {
-            EXPECT_THAT(e.msg(), testing::HasSubstr("git-source-imports"));
+            // They may fail to download, but not because of Git source imports.
+            EXPECT_THAT(e.msg(), testing::Not(testing::HasSubstr("git-source-imports")));
         }
     }
+}
+
+TEST_F(TectonixGitSourceTest, paths_outside_roots_import_normally)
+{
+    auto outside = createTempDir();
+    AutoDelete deleteOutside(outside, true);
+    std::ofstream(outside / "file") << "outside";
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath(outside.string());
+    auto copied = ctx->eval("\"${./file}\"", base).string_view();
+    EXPECT_TRUE(copied.starts_with(ctx->store->storeDir + "/")) << copied;
+    // Filters and expected hashes keep ordinary meaning outside roots.
+    EXPECT_NO_THROW(ctx->eval("builtins.path { path = ./.; filter = p: t: true; }", base));
+    // Inside the root, the same literal is Git-addressed.
+    auto inside = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    EXPECT_TRUE(ctx->eval("\"${./zone.nix}\"", inside).string_view().find("-nixgit") != std::string_view::npos);
 }
 
 TEST_F(TectonixTest, manifest_returns_path_to_metadata_mapping)

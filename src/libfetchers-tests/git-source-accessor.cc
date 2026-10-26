@@ -48,6 +48,11 @@ struct IdentityAccessor : MemorySourceAccessor
         throw Error("unexpected fingerprint lookup during Git source import");
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        return std::filesystem::path("/roots/repo") / std::string(path.rel());
+    }
+
     // Identity forwarding must not fall back to reading/hashing the content.
     void readFile(const CanonPath &, Sink &, fun<void(uint64_t)>) override
     {
@@ -179,6 +184,7 @@ public:
         enabled.insert(Xp::GitHashing);
         experimentalFeatureSettings.experimentalFeatures = enabled;
         settings.gitSourceImports = true;
+        settings.gitSourceRoots = Strings{"/roots/repo"};
     }
 
     void TearDown() override
@@ -231,16 +237,53 @@ TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_fail_before
     EXPECT_FALSE(filtered);
 }
 
-TEST_F(GitSourceImportTest, legacy_hash_cache_cannot_bypass_git_identity)
+TEST_F(GitSourceImportTest, paths_outside_roots_use_ordinary_imports)
 {
     auto memory = make_ref<MemorySourceAccessor>();
     memory->addFile(CanonPath("file"), "contents");
     SourcePath path{memory, CanonPath("file")};
-    settings.gitSourceImports = false;
-    EXPECT_NO_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun));
-    settings.gitSourceImports = true;
-    EXPECT_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun), Error);
+    EXPECT_FALSE(isGitSourcePath(settings, path));
+    auto ordinary = fetchToStore(settings, *store, path, FetchMode::DryRun);
+    EXPECT_FALSE(ordinary.isGit());
+    EXPECT_NO_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun));
+    PathFilter all = [](const std::string &) { return true; };
+    EXPECT_NO_THROW(
+        fetchToStore(settings, *store, path, FetchMode::DryRun, "file", ContentAddressMethod::Raw::NixArchive, &all));
+}
+
+TEST_F(GitSourceImportTest, paths_inside_roots_never_fall_back)
+{
+    struct Located : MemorySourceAccessor
+    {
+        std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+        {
+            return std::filesystem::path("/roots/repo/sub/..") / std::string(path.rel());
+        }
+    };
+
+    auto located = make_ref<Located>();
+    located->addFile(CanonPath("file"), "contents");
+    SourcePath path{located, CanonPath("file")};
+    EXPECT_TRUE(isGitSourcePath(settings, path));                                 // Normalized before matching.
+    EXPECT_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun), Error); // No Git identity.
     EXPECT_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun), Error);
+    // Fetcher results never use Git addressing, even inside a root.
+    EXPECT_FALSE(fetchToStore(
+                     settings,
+                     *store,
+                     path,
+                     FetchMode::DryRun,
+                     "file",
+                     ContentAddressMethod::Raw::NixArchive,
+                     nullptr,
+                     NoRepair,
+                     false)
+                     .isGit());
+    settings.gitSourceRoots = Strings{"/roots/repository"}; // A sibling prefix is not a parent.
+    EXPECT_FALSE(isGitSourcePath(settings, path));
+    settings.gitSourceImports = false;
+    settings.gitSourceRoots = Strings{"/roots/repo"};
+    EXPECT_FALSE(isGitSourcePath(settings, path));
 }
 
 } // namespace nix

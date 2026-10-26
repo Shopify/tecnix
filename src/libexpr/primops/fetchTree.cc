@@ -87,9 +87,6 @@ struct FetchTreeParams
 static void fetchTree(
     EvalState & state, const PosIdx pos, Value ** args, Value & v, const FetchTreeParams & params = FetchTreeParams{})
 {
-    if (state.fetchSettings.gitSourceImports)
-        throw Error(
-            "fetchTree/fetchGit are not yet supported with git-source-imports; use the configured Git snapshot");
     fetchers::Input input{};
     NixStringContext context;
     std::optional<std::string> type;
@@ -360,8 +357,6 @@ static void fetch(
     bool unpack,
     std::string name)
 {
-    if (state.fetchSettings.gitSourceImports)
-        throw Error("%s is not yet supported with git-source-imports; use the configured Git snapshot", who);
     std::optional<std::string> url;
     std::optional<Hash> expectedHash;
 

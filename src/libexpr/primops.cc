@@ -2931,7 +2931,7 @@ static void addPath(
     const NixStringContext & context)
 {
     try {
-        if (state.fetchSettings.gitSourceImports) {
+        if (isGitSourcePath(state.fetchSettings, path.resolveSymlinks(SymlinkResolution::Ancestors))) {
             // Before expected-hash cache hits, context realization, or even
             // constructing a filter callback. Unsupported inputs never copy.
             if (filterFun)

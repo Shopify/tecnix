@@ -257,6 +257,16 @@ struct SourceAccessor : std::enable_shared_from_this<SourceAccessor>
      * Dirty or filtered accessors must not return their underlying clean ID.
      * Access-control checks and semantic dependency recording still apply.
      */
+    /**
+     * Where `path` lives, for matching `git-source-roots`: the physical path
+     * by default. Accessors over a checkout or Worldtree view report that
+     * location even for clean paths read from Git. Not a license to read it.
+     */
+    virtual std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path)
+    {
+        return getPhysicalPath(path);
+    }
+
     virtual std::optional<GitObjectSource> getGitObject(const CanonPath & path)
     {
         return std::nullopt;

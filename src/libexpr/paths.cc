@@ -86,28 +86,23 @@ StorePath EvalState::mountInput(
     bool requireLockable,
     bool forceNarHash)
 {
-    if (fetchSettings.gitSourceImports
-        && (forceNarHash || originalInput.getNarHash() || input.getNarHash()
-            || (requireLockable && (!settings.lazyTrees || !settings.lazyLocks || !input.isLocked(fetchSettings)))))
-        throw Error("NAR-pinned inputs are unsupported with git-source-imports");
-
-    auto storePath =
-        settings.lazyTrees
-            ? StorePath::random(input.getName())
-            : fetchToStore(
-                  fetchSettings,
-                  *store,
-                  accessor,
-                  fetchSettings.gitSourceImports && settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
-                  input.getName());
+    auto storePath = settings.lazyTrees ? StorePath::random(input.getName())
+                                        : fetchToStore(
+                                              fetchSettings,
+                                              *store,
+                                              accessor,
+                                              FetchMode::Copy,
+                                              input.getName(),
+                                              ContentAddressMethod::Raw::NixArchive,
+                                              nullptr,
+                                              NoRepair,
+                                              /* Fetcher results always use ordinary NAR imports. */ false);
 
     allowPath(storePath); // FIXME: should just whitelist the entire virtual store
 
     std::optional<Hash> _narHash;
 
     auto getNarHash = [&]() {
-        if (fetchSettings.gitSourceImports)
-            throw Error("NAR-pinned inputs are unsupported with git-source-imports");
         if (!_narHash) {
             if (store->isValidPath(storePath))
                 _narHash = store->queryPathInfo(storePath)->requireNarHash();

@@ -55,6 +55,8 @@ struct FilteringSourceAccessor : SourceAccessor
 
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override;
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override;
+
     bool tracksEvalAccesses(const CanonPath & path) override;
 
     void recordEvalAccess(const CanonPath & path) override;

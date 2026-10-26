@@ -759,6 +759,11 @@ struct TecnixSubtreeAccessor : ForwardingSourceAccessor
         return next->getGitObject(map(path));
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        return next->getSourceLocation(map(path));
+    }
+
     void recordEvalAccess(const CanonPath & path) override
     {
         next->recordEvalAccess(map(path));

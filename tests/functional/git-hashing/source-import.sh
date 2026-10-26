@@ -80,6 +80,7 @@ import_path() {
     nix-instantiate --eval --strict --json --read-write-mode \
         --option git-source-imports true \
         --option git-source-object-resolver "$resolver" \
+        --option git-source-roots "$repo" \
         --option tectonix-git-dir "$repo/.git" \
         --option tectonix-git-sha "$revision" \
         --option tectonix-checkout-path "$repo" \
@@ -89,6 +90,18 @@ import_path() {
 # Trusted clients also cannot override either executable.
 blob=$(import_path source/blob --option git-source-materializer /must-not-run --option git-source-cleanup /must-not-run)
 grep -qxF "$revision:source/blob" "$repo/.git/resolutions"
+# Paths outside git-source-roots keep ordinary NAR-backed imports.
+mkdir -p "$TEST_ROOT/outside"
+echo outside > "$TEST_ROOT/outside/file"
+outside=$(nix-instantiate --eval --strict --json --read-write-mode \
+    --option git-source-imports true --option git-source-object-resolver "$resolver" \
+    --option git-source-roots "$repo" --option tectonix-git-dir "$repo/.git" \
+    --option tectonix-git-sha "$revision" --option tectonix-checkout-path "$repo" \
+    --expr "toString (builtins.path { path = $TEST_ROOT/outside/file; name = \"outside\"; })" | jq -r .)
+[[ $outside == "$NIX_STORE_DIR"/* ]]
+nix-store -q --hash "$outside" > /dev/null
+# Roots are explicit: import mode without them is refused.
+expectStderr 1 nix-instantiate --eval --option git-source-imports true --expr 1 | grepQuiet git-source-roots
 # Git sources live beside the store, named by object ID only.
 [[ $blob == "$(dirname "$NIX_STORE_DIR")/git/$blobOid-nixgit" ]]
 [[ $(cat "$blob") == hello ]]

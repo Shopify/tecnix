@@ -59,6 +59,11 @@ struct ForwardingSourceAccessor : SourceAccessor
         return next->getFingerprint(path);
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        return next->getSourceLocation(path);
+    }
+
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
     {
         return next->getGitObject(path);

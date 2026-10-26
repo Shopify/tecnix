@@ -353,8 +353,15 @@ EvalState::EvalState(
     , attrSelects(make_ref<decltype(attrSelects)::element_type>())
     , executor{make_ref<Executor>(settings)}
 {
-    if (fetchSettings.gitSourceImports)
+    if (fetchSettings.gitSourceImports) {
         experimentalFeatureSettings.require(Xp::GitHashing);
+        auto & roots = fetchSettings.gitSourceRoots.get();
+        if (roots.empty())
+            throw UsageError("git-source-imports requires at least one git-source-roots directory");
+        for (auto & root : roots)
+            if (!std::filesystem::path(root).is_absolute())
+                throw UsageError("git-source-roots entries must be absolute, got '%s'", root);
+    }
 
     corepkgsFS->setPathDisplay("<nix", ">");
     internalFS->setPathDisplay("«nix-internal»", "");

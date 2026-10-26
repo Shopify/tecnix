@@ -62,6 +62,11 @@ std::pair<CanonPath, std::optional<std::string>> FilteringSourceAccessor::getFin
     return next->getFingerprint(prefix / path);
 }
 
+std::optional<std::filesystem::path> FilteringSourceAccessor::getSourceLocation(const CanonPath & path)
+{
+    return next->getSourceLocation(prefix / path);
+}
+
 std::optional<GitObjectSource> FilteringSourceAccessor::getGitObject(const CanonPath & path)
 {
     checkAccess(path);
