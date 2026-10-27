@@ -160,8 +160,10 @@ LocalStore::LocalStore(ref<const Config> config)
     const auto & gcSettings = localSettings.getGCSettings();
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
-    if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly)
+    if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly) {
         createDirs(getRealGitSourceDir());
+        createDirs(config->stateDir.get() / "git-source-locks");
+    }
 
     for (auto & perUserDir : {profilesDir / "per-user", gcRootsDir / "per-user"}) {
         createDirs(perUserDir);

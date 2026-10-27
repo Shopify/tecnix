@@ -276,16 +276,22 @@ TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
     gitSourceMaterializerSettings.program = "";
     gitSourceMaterializerSettings.cleanupProgram = "";
     gitSourceMaterializerSettings.external = true;
+    std::optional<StorePath> imported;
+    {
+        auto store = open();
+        auto path = expected(*store);
+        EXPECT_THROW(store->addGitSource("source", source), Error); // Not provided (yet).
+        EXPECT_FALSE(store->isValidPathUncached(path));
+        writeFile(store->toRealPath(path), "provided"); // E.g. a lazy Worldtree object mount.
+        EXPECT_EQ(store->addGitSource("source", source), path);
+        EXPECT_TRUE(store->isValidPathUncached(path));
+        EXPECT_EQ(store->addGitSource("source", source), path);
+        EXPECT_FALSE(pathExists(source.gitDir / "calls")); // No helper ever ran.
+        imported = path;
+    } // Release the temporary root before GC.
     auto store = open();
-    auto path = expected(*store);
-    EXPECT_THROW(store->addGitSource("source", source), Error); // Not provided (yet).
-    EXPECT_FALSE(store->isValidPathUncached(path));
-    writeFile(store->toRealPath(path), "provided"); // E.g. a lazy Worldtree object mount.
-    EXPECT_EQ(store->addGitSource("source", source), path);
-    EXPECT_TRUE(store->isValidPathUncached(path));
-    EXPECT_EQ(store->addGitSource("source", source), path);
-    EXPECT_FALSE(pathExists(source.gitDir / "calls")); // No helper ever ran.
-    collect(*store, path);                             // GC drops only Nix's record.
+    auto path = *imported;
+    collect(*store, path); // GC drops only Nix's record.
     EXPECT_FALSE(store->isValidPathUncached(path));
     EXPECT_EQ(readFile(store->toRealPath(path)), "provided");
     EXPECT_FALSE(pathExists(store->gitSourceStateDir / path.to_string()));
