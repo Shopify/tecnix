@@ -12,20 +12,47 @@ namespace nix {
 
 static constexpr auto refLength = StorePath::HashLen;
 
-static void search(std::string_view s, StringSet & hashes, StringSet & seen)
+static bool isGitObjectId(std::string_view s)
 {
-    for (size_t i = 0; i + refLength <= s.size();) {
+    return (s.size() == 40 || s.size() == 64)
+           && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+static bool isLowerHex(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+RefScanSink::RefScanSink(StringSet && hashes_)
+    : maxLength(refLength)
+{
+    for (auto & h : hashes_) {
+        if (isGitObjectId(h)) {
+            hexLengths.insert(h.size());
+            maxLength = std::max(maxLength, h.size());
+            hexHashes.insert(h);
+        } else
+            hashes.insert(h);
+    }
+}
+
+/* Find every window of `len` characters that all satisfy `valid` and are in
+   `hashes`, skipping past invalid characters like a Boyer-Moore bad-character rule. */
+template<typename Valid>
+static void searchWindows(std::string_view s, size_t len, Valid valid, StringSet & hashes, StringSet & seen)
+{
+    for (size_t i = 0; i + len <= s.size();) {
         int j;
         bool match = true;
-        for (j = refLength - 1; j >= 0; --j)
-            if (!BaseNix32::lookupReverse(s[i + j])) {
+        for (j = len - 1; j >= 0; --j)
+            if (!valid(s[i + j])) {
                 i += j + 1;
                 match = false;
                 break;
             }
         if (!match)
             continue;
-        std::string ref(s.substr(i, refLength));
+        std::string ref(s.substr(i, len));
         if (hashes.erase(ref)) {
             debug("found reference to '%1%' at offset '%2%'", ref, i);
             seen.insert(ref);
@@ -34,19 +61,28 @@ static void search(std::string_view s, StringSet & hashes, StringSet & seen)
     }
 }
 
+void RefScanSink::search(std::string_view s)
+{
+    if (!hashes.empty())
+        searchWindows(s, refLength, [](char c) { return BaseNix32::lookupReverse(c).has_value(); }, hashes, seen);
+    for (auto len : hexLengths)
+        if (!hexHashes.empty())
+            searchWindows(s, len, isLowerHex, hexHashes, seen);
+}
+
 void RefScanSink::operator()(std::string_view data)
 {
     /* It's possible that a reference spans the previous and current
        fragment, so search in the concatenation of the tail of the
        previous fragment and the start of the current fragment. */
     auto s = tail;
-    auto tailLen = std::min(data.size(), refLength);
+    auto tailLen = std::min(data.size(), maxLength);
     s.append(data.data(), tailLen);
-    search(s, hashes, seen);
+    search(s);
 
-    search(data, hashes, seen);
+    search(data);
 
-    auto rest = refLength - tailLen;
+    auto rest = maxLength - tailLen;
     if (rest < tail.size())
         tail = tail.substr(tail.size() - rest);
     tail.append(data.data() + data.size() - tailLen, tailLen);

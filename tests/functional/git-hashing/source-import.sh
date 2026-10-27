@@ -133,6 +133,24 @@ startDaemon
 [[ $(import_path source/blob) == "$blob" ]]
 [[ $(wc -l < "$repo/.git/materializations") -eq $materializations ]]
 
+# A build output that embeds a Git source path references it (reference
+# scanning matches hex object IDs), so GC keeps the source alive.
+user=$(nix-build --no-out-link --read-write-mode \
+    --option git-source-imports true --option git-source-object-resolver "$resolver" \
+    --option git-source-roots "$repo" --option tectonix-git-dir "$repo/.git" \
+    --option tectonix-git-sha "$revision" --option tectonix-checkout-path "$repo" \
+    -E "with import ${config_nix}; mkDerivation {
+          name = \"uses-git-source\";
+          src = builtins.path { path = builtins.toPath \"$repo/source\"; name = \"git-source-poc\"; };
+          buildCommand = \"echo \$src/blob > \$out\";
+        }")
+[[ $(cat "$user") == "$tree/blob" ]]
+nix-store -q --references "$user" | grepQuiet -xF "$tree"
+nix-store -q --referrers "$tree" | grepQuiet -xF "$user"
+expectStderr 1 nix-store --delete "$tree" | grepQuiet "referenced by path '$user'"
+nix-store -q --requisites "$user" | grepQuiet -xF "$tree"
+nix-store --delete "$user"
+
 nix-store --delete "$blob" "$tree"
 [[ ! -e "$blob" && ! -e "$tree" ]]
 grep -Fx "$blob" "$repo/.git/cleanups"
