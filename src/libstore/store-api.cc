@@ -67,7 +67,7 @@ StoreConfig::StoreConfig(const Params & params)
 
 bool StoreDirConfig::isInStore(std::string_view path) const
 {
-    // Git source paths (`<gitSourceDir>/<oid>-nixgit`) are store objects too.
+    // Git source paths (`<gitSourceDir>/<oid>`) are store objects too.
     return isInDir(path, storeDir) || isInDir(path, gitSourceDir());
 }
 

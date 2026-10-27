@@ -50,6 +50,19 @@ struct GitSourceMaterializerSettings : Config
           a durable marker for retry. Client overrides are always ignored.
         )"};
 
+    Setting<bool> external{
+        this,
+        false,
+        "git-source-dir-external",
+        R"(
+          Treat the Git source directory (`/nix/git`, beside the store) as
+          provided externally, e.g. a lazy Worldtree mount of every Git object by
+          ID. Imports then call no materializer: a source is recorded when
+          `/nix/git/<oid>` already exists, and GC only drops the record, never
+          deleting or unmounting anything. The helpers are not required.
+          Client overrides, including those of trusted clients, are ignored.
+        )"};
+
     Setting<std::string> gitDir{
         this,
         "",

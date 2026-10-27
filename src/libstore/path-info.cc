@@ -72,7 +72,7 @@ void UnkeyedValidPathInfo::setDatabaseHash(std::string_view encoded)
 ValidPathInfo ValidPathInfo::makeGitSource(const StoreDirConfig & store, std::string_view name, const Hash & oid)
 {
     auto ca = ContentAddressWithReferences::fromParts(ContentAddressMethod::Raw::Git, oid, {});
-    // `name` is not part of a Git source path: `/nix/git/<oid>-nixgit`.
+    // `name` is not part of a Git source path: `/nix/git/<oid>`.
     ValidPathInfo info{StorePath::fromGitObject(oid), UnkeyedValidPathInfo{store, std::nullopt}};
     info.ca = ContentAddress{.method = ContentAddressMethod::Raw::Git, .hash = oid};
     info.validateGitSource(store);

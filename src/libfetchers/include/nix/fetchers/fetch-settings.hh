@@ -101,7 +101,7 @@ struct Settings : public Config
         "git-source-roots",
         R"(
           Absolute directories whose sources `git-source-imports` addresses by
-          Git object ID (as `/nix/git/<oid>-nixgit`). Required in that mode; there
+          Git object ID (as `/nix/git/<oid>`). Required in that mode; there
           is no default. A path is inside a root if its location (after resolving
           symlinks) is within one: physical paths by path, Tecnix World paths by
           their checkout or Worldtree view. Inside a root, imports are strict:

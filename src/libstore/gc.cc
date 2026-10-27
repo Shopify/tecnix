@@ -759,8 +759,8 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 for (auto & entry : std::filesystem::directory_iterator(gitSourceStateDir)) {
                     checkInterrupt();
                     auto name = entry.path().filename().string();
-                    auto path = name.ends_with(StorePath::gitSuffix) ? StorePath::parseGitBaseName(name)
-                                                                     : parseStorePath(storeDir + "/" + name);
+                    auto path = StorePath::isGitBaseName(name) ? StorePath::parseGitBaseName(name)
+                                                               : parseStorePath(storeDir + "/" + name);
                     deleteReferrersClosure(path);
                 }
 

@@ -8,10 +8,16 @@ bool LocalStore::supportsGitSourceImports() const
 {
 #ifndef _WIN32
     // Overlay stores need their own lifecycle implementation.
-    return gitSourceMaterializer.has_value() && !config->getReadOnly() && typeid(*this) == typeid(LocalStore);
+    return (gitSourceMaterializer.has_value() || gitSourceExternal) && !config->getReadOnly()
+           && typeid(*this) == typeid(LocalStore);
 #else
     return false;
 #endif
+}
+
+std::filesystem::path LocalStore::gitSourceLock(const StorePath & path) const
+{
+    return config->stateDir.get() / "git-source-locks" / path.to_string();
 }
 
 std::filesystem::path LocalStore::gitSourceMarker(const StorePath & path) const
@@ -44,7 +50,7 @@ void LocalStore::prepareGitSourceDeletion(const StorePath & path)
         if (!info || info->narHash)
             return;
     }
-    if (!gitSourceMaterializer)
+    if (!gitSourceMaterializer && !gitSourceExternal)
         throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
     // Must survive invalidation: GC removes the validity row before deleting.
     if (!marked)
@@ -53,9 +59,12 @@ void LocalStore::prepareGitSourceDeletion(const StorePath & path)
 
 void LocalStore::cleanupGitSource(const StorePath & path)
 {
-    if (!gitSourceMaterializer)
+    if (gitSourceExternal) {
+        // The external provider owns the bytes: drop only Nix's record of them.
+    } else if (!gitSourceMaterializer)
         throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
-    gitSourceMaterializer->cleanup(toRealPath(path));
+    else
+        gitSourceMaterializer->cleanup(toRealPath(path));
     std::error_code ec;
     std::filesystem::remove(gitSourceMarker(path), ec);
     if (ec)
@@ -66,21 +75,40 @@ void LocalStore::cleanupGitSource(const StorePath & path)
 StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
 {
     if (!supportsGitSourceImports())
-        throw Unsupported("Git source imports require a writable local store and both daemon-configured executables");
+        throw Unsupported(
+            "Git source imports require a writable local store and either both daemon-configured executables or git-source-dir-external");
     experimentalFeatureSettings.require(Xp::GitHashing);
-    gitSourceMaterializer->validateSource(source); // Also enforced on cache hits.
+    if (gitSourceMaterializer)
+        gitSourceMaterializer->validateSource(source); // Also enforced on cache hits.
+    else if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)
+        throw Error("Git source imports require a SHA-1 or SHA-256 object ID");
     auto info = ValidPathInfo::makeGitSource(*this, name, source.oid);
     auto realPath = toRealPath(info.path);
-    createDirs(realPath.parent_path());
+    if (!gitSourceExternal)
+        createDirs(realPath.parent_path());
+    createDirs(gitSourceLock(info.path).parent_path());
 
     addTempRoot(info.path); // Before the lock: cooperate with an active GC.
-    PathLocks lock({realPath});
+    PathLocks lock({gitSourceLock(info.path)});
     lock.setDeletion(true);
     invalidatePathInfoCacheFor(info.path);
     auto existing = maybeQueryPathInfo(info.path);
+    if (existing && (existing->ca != info.ca || !existing->references.empty() || existing->narHash))
+        throw Error("existing Git source record does not match the requested Git object");
+    if (gitSourceExternal) {
+        // `/nix/git` is provided externally (e.g. a lazy Worldtree object mount).
+        // Never materialize, delete or unmount: only record what it provides.
+        // The lookup itself may fetch the object lazily.
+        if (!GitSourceMaterializer::destinationExists(realPath))
+            throw Error("the external Git source directory does not provide '%s'", realPath.string());
+        GitSourceMaterializer::checkReady(realPath);
+        if (!existing) {
+            markGitSource(info.path); // Lets GC find and drop the record later.
+            registerValidPath(info);
+        }
+        return info.path;
+    }
     if (existing) {
-        if (existing->ca != info.ca || !existing->references.empty() || existing->narHash)
-            throw Error("existing Git source record does not match the requested Git object");
         if (!repair) {
             // The record outlives the helper's output (e.g. a mount lost on
             // reboot). Only call the materializer when the path is absent.

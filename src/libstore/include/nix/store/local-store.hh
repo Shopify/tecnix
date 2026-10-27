@@ -193,6 +193,8 @@ private:
     AutoCloseFD globalLock;
 
     const std::optional<GitSourceMaterializer> gitSourceMaterializer;
+    /** `git-source-dir-external`, snapshotted when the store is opened. */
+    const bool gitSourceExternal;
 
     struct State
     {
@@ -243,6 +245,9 @@ public:
     const std::filesystem::path tempRootsDir;
     const std::filesystem::path fnTempRoots;
     const std::filesystem::path gitSourceStateDir;
+
+    /** Lock files for Git source paths; the Git source directory may be read-only. */
+    std::filesystem::path gitSourceLock(const StorePath & path) const;
 
 private:
 

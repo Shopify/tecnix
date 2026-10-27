@@ -202,7 +202,7 @@ TEST_F(GitSourceImportTest, dryRun_uses_only_the_object_id_and_name)
     // No source-to-NAR cache or fingerprint path; identity is consulted on
     // every call so dirty checks and dependency recording cannot be skipped.
     EXPECT_EQ(source->lookups, 2);
-    // The name is not part of a Git source path (`/nix/git/<oid>-nixgit`).
+    // The name is not part of a Git source path (`/nix/git/<oid>`).
     EXPECT_EQ(fetchToStore(settings, *store, {source, CanonPath("dir")}, FetchMode::DryRun, "other"), expected);
 }
 

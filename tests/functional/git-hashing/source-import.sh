@@ -103,7 +103,7 @@ nix-store -q --hash "$outside" > /dev/null
 # Roots are explicit: import mode without them is refused.
 expectStderr 1 nix-instantiate --eval --option git-source-imports true --expr 1 | grepQuiet git-source-roots
 # Git sources live beside the store, named by object ID only.
-[[ $blob == "$(dirname "$NIX_STORE_DIR")/git/$blobOid-nixgit" ]]
+[[ $blob == "$(dirname "$NIX_STORE_DIR")/git/$blobOid" ]]
 [[ $(cat "$blob") == hello ]]
 [[ ! -x "$blob" ]] # Raw standalone blob identity has no executable bit.
 [[ $(cat "$repo/.git/materializations") == "$blobOid" ]]

@@ -519,7 +519,7 @@ TEST_F(TectonixGitSourceTest, paths_outside_roots_import_normally)
     }
     // Inside the root, the same literal is Git-addressed.
     auto inside = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
-    EXPECT_TRUE(ctx->eval("\"${./zone.nix}\"", inside).string_view().find("-nixgit") != std::string_view::npos);
+    EXPECT_TRUE(ctx->eval("\"${./zone.nix}\"", inside).string_view().starts_with("/nix/git/"));
 }
 
 TEST_F(TectonixTest, manifest_returns_path_to_metadata_mapping)

@@ -15,7 +15,8 @@ bool GitSourceMaterializerSettings::isDaemonOnlySetting(std::string_view name) c
 {
     if (name.starts_with("extra-"))
         name.remove_prefix(6);
-    for (auto * setting : {&program, &cleanupProgram, &gitDir})
+    for (const AbstractSetting * setting :
+         std::initializer_list<const AbstractSetting *>{&program, &cleanupProgram, &gitDir, &external})
         if (name == setting->name || setting->aliases.contains(std::string(name)))
             return true;
     return false;

@@ -7,6 +7,7 @@
 #include "nix/store/sqlite.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
 #include "nix/util/processes.hh"
 
 namespace nix {
@@ -268,6 +269,29 @@ TEST_F(GitSourceImportTest, garbageCollectionRetriesMarkerWithoutDestination)
     EXPECT_EQ(readFile(source.gitDir / "cleanups"), "cleanup\n");
 }
 
+TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
+{
+    auto oldExternal = gitSourceMaterializerSettings.external.get();
+    Finally restore([&]() { gitSourceMaterializerSettings.external = oldExternal; });
+    gitSourceMaterializerSettings.program = "";
+    gitSourceMaterializerSettings.cleanupProgram = "";
+    gitSourceMaterializerSettings.external = true;
+    auto store = open();
+    auto path = expected(*store);
+    EXPECT_THROW(store->addGitSource("source", source), Error); // Not provided (yet).
+    EXPECT_FALSE(store->isValidPathUncached(path));
+    writeFile(store->toRealPath(path), "provided"); // E.g. a lazy Worldtree object mount.
+    EXPECT_EQ(store->addGitSource("source", source), path);
+    EXPECT_TRUE(store->isValidPathUncached(path));
+    EXPECT_EQ(store->addGitSource("source", source), path);
+    EXPECT_FALSE(pathExists(source.gitDir / "calls")); // No helper ever ran.
+    collect(*store, path);                             // GC drops only Nix's record.
+    EXPECT_FALSE(store->isValidPathUncached(path));
+    EXPECT_EQ(readFile(store->toRealPath(path)), "provided");
+    EXPECT_FALSE(pathExists(store->gitSourceStateDir / path.to_string()));
+    EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+}
+
 TEST_F(GitSourceImportTest, gitSourcePathsCannotCarryNarMetadata)
 {
     auto store = open();
@@ -283,7 +307,7 @@ TEST_F(GitSourceImportTest, recordsLiveBesideTheStoreAndMaterializeOnlyWhenAbsen
     auto store = open();
     auto path = store->addGitSource("source", source);
     EXPECT_TRUE(path.isGit());
-    EXPECT_EQ(store->printStorePath(path), "/nix/git/" + source.oid.to_string(HashFormat::Base16, false) + "-nixgit");
+    EXPECT_EQ(store->printStorePath(path), "/nix/git/" + source.oid.to_string(HashFormat::Base16, false));
     EXPECT_EQ(store->toRealPath(path).parent_path(), root / "store-root" / "nix" / "git");
     EXPECT_EQ(store->addGitSource("source", source), path); // Present: no helper call.
     EXPECT_EQ(readFile(source.gitDir / "calls"), "call\n");

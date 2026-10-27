@@ -129,6 +129,7 @@ LocalStore::LocalStore(ref<const Config> config)
         experimentalFeatureSettings.require(Xp::GitHashing);
         return GitSourceMaterializer(gitSourceMaterializerSettings);
     }())
+    , gitSourceExternal(gitSourceMaterializerSettings.external.get())
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -159,7 +160,7 @@ LocalStore::LocalStore(ref<const Config> config)
     const auto & gcSettings = localSettings.getGCSettings();
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
-    if (gitSourceMaterializer && !config->readOnly)
+    if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly)
         createDirs(getRealGitSourceDir());
 
     for (auto & perUserDir : {profilesDir / "per-user", gcRootsDir / "per-user"}) {
@@ -418,7 +419,7 @@ AutoCloseFD LocalStore::openGCLock()
 void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath)
 {
     auto name = path.filename().string();
-    auto storePath = name.ends_with(StorePath::gitSuffix) && path.parent_path() == getRealGitSourceDir()
+    auto storePath = StorePath::isGitBaseName(name) && path.parent_path() == getRealGitSourceDir()
                          ? std::optional(StorePath::parseGitBaseName(name))
                          : maybeParseStorePath(storeDir + "/" + name);
     if (storePath && storePath->isGit() && !hasGitSourceMarker(*storePath))
@@ -426,7 +427,7 @@ void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & 
     if (storePath && hasGitSourceMarker(*storePath)) {
         if (path != toRealPath(*storePath))
             throw Error("refusing Git source cleanup outside its store destination");
-        PathLocks lock({path});
+        PathLocks lock({storePath->isGit() ? gitSourceLock(*storePath) : path});
         cleanupGitSource(*storePath);
         lock.setDeletion(true);
         bytesFreed = 0; // Unknown; never traverse the source to account for bytes.

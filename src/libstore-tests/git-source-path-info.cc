@@ -178,30 +178,30 @@ TEST_F(GitSourcePathInfoTest, gitSourcePathsLiveBesideTheStore)
     auto hex = oid.to_string(HashFormat::Base16, false);
     auto path = StorePath::fromGitObject(oid);
     EXPECT_TRUE(path.isGit());
-    EXPECT_EQ(path.name(), "nixgit");
+    EXPECT_EQ(path.name(), "git");
     EXPECT_EQ(path.hashPart(), hex);
     EXPECT_FALSE(path.isDerivation());
     EXPECT_EQ(store.gitSourceDir(), "/nix/git");
     auto printed = store.printStorePath(path);
-    EXPECT_EQ(printed, "/nix/git/" + hex + "-nixgit");
+    EXPECT_EQ(printed, "/nix/git/" + hex);
     EXPECT_EQ(store.parseStorePath(printed), path);
     EXPECT_EQ(store.maybeParseStorePath(printed), path);
-    EXPECT_EQ(StorePath::parseGitBaseName(hex + "-nixgit"), path);
+    EXPECT_EQ(StorePath::parseGitBaseName(hex), path);
     // String context and JSON carry base names; the kind must survive.
     EXPECT_EQ(StorePath::fromBaseName(path.to_string()), path);
     EXPECT_FALSE(StorePath::fromBaseName(StorePath::dummy.to_string()).isGit());
-    EXPECT_FALSE(StorePath::fromBaseName("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-x-nixgit").isGit());
+    EXPECT_FALSE(StorePath::fromBaseName("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-x").isGit());
     auto sha256 = StorePath::fromGitObject(hashString(HashAlgorithm::SHA256, "object"));
     EXPECT_EQ(sha256.hashPart().size(), 64u);
     EXPECT_NE(sha256, path);
     EXPECT_THROW(StorePath::fromGitObject(hashString(HashAlgorithm::MD5, "object")), BadStorePath);
-    for (auto bad : {"/nix/git/" + hex, "/nix/git/" + hex.substr(1) + "-nixgit", "/nix/git/" + hex + "-other"})
+    for (auto bad : {"/nix/git/" + hex + "-nixgit", "/nix/git/" + hex.substr(1), "/nix/git/" + hex + "0"})
         EXPECT_FALSE(store.maybeParseStorePath(bad)) << bad;
     std::string upper = hex;
     for (auto & c : upper)
         c = std::toupper(c);
-    EXPECT_FALSE(store.maybeParseStorePath("/nix/git/" + upper + "-nixgit"));
-    EXPECT_FALSE(store.maybeParseStorePath("/elsewhere/" + hex + "-nixgit"));
+    EXPECT_FALSE(store.maybeParseStorePath("/nix/git/" + upper));
+    EXPECT_FALSE(store.maybeParseStorePath("/elsewhere/" + hex));
     EXPECT_FALSE(StorePath::dummy.isGit());
 }
 

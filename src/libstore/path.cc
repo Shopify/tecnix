@@ -71,25 +71,26 @@ StorePath StorePath::fromGitObject(const Hash & oid)
 {
     if (oid.algo != HashAlgorithm::SHA1 && oid.algo != HashAlgorithm::SHA256)
         throw BadStorePath("Git source paths require a SHA-1 or SHA-256 object ID");
-    return StorePath(GitTag{}, oid.to_string(HashFormat::Base16, false) + std::string(gitSuffix));
+    return StorePath(GitTag{}, oid.to_string(HashFormat::Base16, false));
+}
+
+bool StorePath::isGitBaseName(std::string_view baseName) noexcept
+{
+    return (baseName.size() == 40 || baseName.size() == 64)
+           && std::ranges::all_of(baseName, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 StorePath StorePath::parseGitBaseName(std::string_view baseName)
 {
-    if (!baseName.ends_with(gitSuffix))
-        throw BadStorePath("'%s' is not a Git source path: missing '%s' suffix", baseName, gitSuffix);
-    auto oid = baseName.substr(0, baseName.size() - gitSuffix.size());
-    if ((oid.size() != 40 && oid.size() != 64)
-        || !std::ranges::all_of(oid, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+    if (!isGitBaseName(baseName))
         throw BadStorePath("'%s' is not a Git source path: expected a full lowercase hex object ID", baseName);
     return StorePath(GitTag{}, std::string(baseName));
 }
 
 StorePath StorePath::fromBaseName(std::string_view baseName)
 {
-    if (baseName.ends_with(gitSuffix) && baseName.size() > HashLen && baseName[HashLen] != '-')
-        return parseGitBaseName(baseName);
-    return StorePath(baseName);
+    // Unambiguous: a store base name has '-' at index HashLen; a Git one is all hex.
+    return isGitBaseName(baseName) ? parseGitBaseName(baseName) : StorePath(baseName);
 }
 
 bool StorePath::isDerivation() const noexcept
