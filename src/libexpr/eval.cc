@@ -268,28 +268,37 @@ EvalState::EvalState(
     , settings{settings}
     , symbols(StaticEvalSymbols::staticSymbolTable())
     , repair(NoRepair)
-    , storeFS(makeMountedSourceAccessor({
-          {CanonPath::root, makeEmptySourceAccessor()},
-          /* In the pure eval case, we can simply require
-             valid paths. However, in the *impure* eval
-             case this gets in the way of the union
-             mechanism, because an invalid access in the
-             upper layer will *not* be caught by the union
-             source accessor, but instead abort the entire
-             lookup.
+    , storeFS(makeMountedSourceAccessor([&] {
+        std::map<CanonPath, ref<SourceAccessor>> mounts{
+            {CanonPath::root, makeEmptySourceAccessor()},
+            /* In the pure eval case, we can simply require
+               valid paths. However, in the *impure* eval
+               case this gets in the way of the union
+               mechanism, because an invalid access in the
+               upper layer will *not* be caught by the union
+               source accessor, but instead abort the entire
+               lookup.
 
-             This happens when the store dir in the
-             ambient file system has a path (e.g. because
-             another Nix store there), but the relocated
-             store does not.
+               This happens when the store dir in the
+               ambient file system has a path (e.g. because
+               another Nix store there), but the relocated
+               store does not.
 
-             TODO make the various source accessors doing
-             access control all throw the same type of
-             exception, and make union source accessor
-             catch it, so we don't need to do this hack.
-           */
-          {CanonPath(store->storeDir), store->getFSAccessor(settings.pureEval)},
-      }))
+               TODO make the various source accessors doing
+               access control all throw the same type of
+               exception, and make union source accessor
+               catch it, so we don't need to do this hack.
+             */
+            {CanonPath(store->storeDir), store->getFSAccessor(settings.pureEval)},
+        };
+        /* Git source paths (`/nix/git/<oid>`) live beside the store; read
+           them through the store too, so relocated (chroot) stores work
+           and pure evaluation can see them. */
+        if (fetchSettings.gitSourceImports)
+            if (auto git = store->getGitSourceFSAccessor(settings.pureEval))
+                mounts.emplace(CanonPath(store->gitSourceDir()), ref<SourceAccessor>(git));
+        return mounts;
+    }()))
     , rootFS([&] {
         /* In pure eval mode, we provide a filesystem that only
            contains the Nix store.

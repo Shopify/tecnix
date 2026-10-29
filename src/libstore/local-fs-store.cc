@@ -88,6 +88,65 @@ struct LocalStoreAccessor : PosixSourceAccessor
     }
 };
 
+/**
+ * The Git source directory (e.g. `/nix/git`), read at its real location
+ * (which a chroot store relocates). Each top-level entry must be a Git
+ * source path, and a valid one if `requireValidPath`.
+ */
+struct LocalGitSourceAccessor : PosixSourceAccessor
+{
+    ref<LocalFSStore> store;
+    bool requireValidPath;
+
+    LocalGitSourceAccessor(ref<LocalFSStore> store, bool requireValidPath)
+        : PosixSourceAccessor(store->getRealGitSourceDir())
+        , store(store)
+        , requireValidPath(requireValidPath)
+    {
+    }
+
+    void requireGitSource(const CanonPath & path)
+    {
+        auto storePath = StorePath::parseGitBaseName(*path.begin());
+        if (requireValidPath && !store->maybeQueryPathInfo(storePath))
+            throw InvalidPath("path '%1%' is not a valid Git source path", store->printStorePath(storePath));
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        if (path.isRoot())
+            return Stat{.type = tDirectory};
+        requireGitSource(path);
+        return PosixSourceAccessor::maybeLstat(path);
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        if (path.isRoot())
+            throw Error("listing the Git source directory is not supported");
+        requireGitSource(path);
+        return PosixSourceAccessor::readDirectory(path);
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        requireGitSource(path);
+        return PosixSourceAccessor::readFile(path, sink, sizeCallback);
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        requireGitSource(path);
+        return PosixSourceAccessor::readLink(path);
+    }
+};
+
+std::shared_ptr<SourceAccessor> LocalFSStore::getGitSourceFSAccessor(bool requireValidPath)
+{
+    return std::make_shared<LocalGitSourceAccessor>(
+        ref<LocalFSStore>(std::dynamic_pointer_cast<LocalFSStore>(shared_from_this())), requireValidPath);
+}
+
 ref<SourceAccessor> LocalFSStore::getFSAccessor(bool requireValidPath)
 {
     return make_ref<LocalStoreAccessor>(

@@ -287,6 +287,16 @@ TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
         EXPECT_TRUE(store->isValidPathUncached(path));
         EXPECT_EQ(store->addGitSource("source", source), path);
         EXPECT_FALSE(pathExists(source.gitDir / "calls")); // No helper ever ran.
+        // Readable through the store at its real (relocated) location, as
+        // the evaluator does for `/nix/git/<oid>/...` in pure mode.
+        auto git = store->getGitSourceFSAccessor(true);
+        ASSERT_TRUE(git);
+        EXPECT_EQ(git->readFile(CanonPath(path.to_string())), "provided");
+        EXPECT_EQ(git->lstat(CanonPath::root).type, SourceAccessor::tDirectory);
+        auto other = StorePath::parseGitBaseName(std::string(40, 'a'));
+        writeFile(store->toRealPath(other), "unrecorded");
+        EXPECT_THROW(git->readFile(CanonPath(other.to_string())), InvalidPath); // Present, not recorded.
+        EXPECT_THROW(git->lstat(CanonPath("not-an-object-id")), BadStorePath);
         imported = path;
     } // Release the temporary root before GC.
     auto store = open();

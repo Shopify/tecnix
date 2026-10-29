@@ -820,6 +820,17 @@ public:
     virtual std::shared_ptr<SourceAccessor> getFSAccessor(const StorePath & path, bool requireValidPath = true) = 0;
 
     /**
+     * @return An object to access the Git source directory (`gitSourceDir()`,
+     * e.g. `/nix/git`) across all Git source paths, with paths relative to
+     * that directory. nullptr if this store cannot read Git source paths
+     * from a local file system.
+     */
+    virtual std::shared_ptr<SourceAccessor> getGitSourceFSAccessor(bool requireValidPath = true)
+    {
+        return nullptr;
+    }
+
+    /**
      * Get an accessor for the store object or throw an Error if it's invalid or
      * doesn't exist.
      *

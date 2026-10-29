@@ -90,6 +90,7 @@ struct alignas(8) /* Work around ASAN failures on i686-linux. */
 
     ref<SourceAccessor> getFSAccessor(bool requireValidPath = true) override;
     std::shared_ptr<SourceAccessor> getFSAccessor(const StorePath & path, bool requireValidPath = true) override;
+    std::shared_ptr<SourceAccessor> getGitSourceFSAccessor(bool requireValidPath = true) override;
 
     /**
      * Creates symlink from the `gcRoot` to the `storePath` and
