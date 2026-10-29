@@ -17,6 +17,8 @@
 #include "nix/store/store-api.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
+#include "nix/util/file-descriptor.hh"
 #include "nix/util/hash.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
@@ -32,6 +34,13 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include <algorithm>
+#ifndef _WIN32
+#  include <fcntl.h>
+#  include <signal.h>
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 #include <cerrno>
 #include <filesystem>
 #include <functional>
@@ -187,15 +196,63 @@ static Hash runGitSourceObjectResolver(
     StringMap environment = getEnv();
     for (auto name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"})
         environment.erase(name);
+    std::string arg = std::string(path.rel());
+    StringSink output;
+#ifndef _WIN32
+    /* posix_spawn, not runProgram: with a custom environment runProgram
+       must fork() rather than vfork(), and fork() copies the page tables of
+       an evaluator that is often several GB, once per resolved path. That
+       made each call cost tens of milliseconds of system time and stalled
+       the other evaluator threads. posix_spawn takes the environment as an
+       argument (glibc spawns with CLONE_VM | CLONE_VFORK). */
+    std::vector<std::string> envStrings;
+    for (auto & [name, value] : environment)
+        envStrings.push_back(name + "=" + value);
+    std::vector<char *> envp;
+    for (auto & e : envStrings)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    std::string programArg = program, commitArg = commit;
+    std::vector<char *> argv{programArg.data(), commitArg.data(), arg.data(), nullptr};
+
+    Pipe out;
+    out.create(); // Close-on-exec: concurrent spawns never inherit it.
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions))
+        throw SysError("initializing spawn actions for git-source-object-resolver");
+    Finally freeActions([&] { posix_spawn_file_actions_destroy(&actions); });
+    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        || posix_spawn_file_actions_adddup2(&actions, out.writeSide.get(), STDOUT_FILENO)
+        || posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str()))
+        throw SysError("preparing spawn actions for git-source-object-resolver");
+    pid_t pid;
+    if (int err = posix_spawn(&pid, program.c_str(), &actions, nullptr, argv.data(), envp.data()))
+        throw SysError(err, "running git-source-object-resolver '%s'", program);
+    out.writeSide.close();
+    try {
+        drainFD(out.readSide.get(), output);
+    } catch (...) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
+            ;
+        throw;
+    }
+    int status;
+    while (waitpid(pid, &status, 0) == -1)
+        if (errno != EINTR)
+            throw SysError("waiting for git-source-object-resolver '%s'", program);
+    if (!statusOk(status))
+        throw Error(
+            "git-source-object-resolver '%s' failed for '%s' at %s: %s", program, path, commit, statusToString(status));
+#else
     OsStringMap osEnvironment;
     for (auto & [name, value] : environment)
         osEnvironment.emplace(name, value);
-    StringSink output;
     try {
         runProgram2({
             .program = program,
             .lookupPath = false,
-            .args = {commit, std::string(path.rel())},
+            .args = {commit, arg},
             .chdir = cwd,
             .environment = std::move(osEnvironment),
             .input = std::string{},
@@ -209,6 +266,7 @@ static Hash runGitSourceObjectResolver(
             commit,
             statusToString(e.status));
     }
+#endif
     std::string_view oid = output.s;
     if (oid.ends_with('\n'))
         oid.remove_suffix(1);
