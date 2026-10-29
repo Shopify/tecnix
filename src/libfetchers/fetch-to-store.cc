@@ -8,6 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <new>
+#include <filesystem>
+#include <optional>
+#include <vector>
 
 namespace nix {
 
@@ -143,6 +146,80 @@ static bool pathWithin(const std::filesystem::path & path, const std::filesystem
     return !rel.empty() && *rel.begin() != "..";
 }
 
+namespace {
+
+/* `weakly_canonical` stats every component, often on FUSE mounts, and
+   isGitSourcePath runs for every path coerced to the store. Canonicalize each
+   root list once, and directories once per process (evaluation treats the
+   file system as a snapshot). */
+struct CanonicalCache
+{
+    boost::concurrent_flat_map<
+        std::string,
+        std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>>
+        roots;
+    boost::concurrent_flat_map<std::string, std::optional<std::filesystem::path>> dirs;
+
+    std::optional<std::filesystem::path> canonicalDir(const std::filesystem::path & dir)
+    {
+        std::optional<std::optional<std::filesystem::path>> found;
+        dirs.cvisit(dir.native(), [&](auto & entry) { found = entry.second; });
+        if (found)
+            return *found;
+        std::error_code ec;
+        auto canonical = std::filesystem::weakly_canonical(dir, ec);
+        std::optional<std::filesystem::path> result;
+        if (!ec)
+            result = std::move(canonical);
+        dirs.emplace(dir.native(), result);
+        return result;
+    }
+
+    /* Same result as weakly_canonical(path): the parent's canonical form
+       plus the leaf, unless the leaf itself is a symlink. */
+    std::optional<std::filesystem::path> canonical(const std::filesystem::path & path)
+    {
+        if (!path.has_parent_path() || path.parent_path() == path || !path.has_filename())
+            return canonicalDir(path);
+        std::error_code ec;
+        auto status = std::filesystem::symlink_status(path, ec);
+        if (!ec && std::filesystem::is_symlink(status)) {
+            auto canonical = std::filesystem::weakly_canonical(path, ec);
+            return ec ? std::nullopt : std::optional{canonical};
+        }
+        auto parent = canonicalDir(path.parent_path());
+        if (!parent)
+            return std::nullopt;
+        return *parent / path.filename();
+    }
+
+    /* By value: concurrent_flat_map does not keep references stable. */
+    std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>
+    rootsFor(const Strings & rootStrings)
+    {
+        auto key = concatStringsSep("\x1f", rootStrings);
+        std::optional<std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>> found;
+        roots.cvisit(key, [&](auto & entry) { found = entry.second; });
+        if (found)
+            return std::move(*found);
+        std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>> computed;
+        for (auto & r : rootStrings) {
+            auto root = std::filesystem::path(r).lexically_normal();
+            computed.emplace_back(root, canonicalDir(root));
+        }
+        roots.emplace(key, computed);
+        return computed;
+    }
+};
+
+CanonicalCache & canonicalCache()
+{
+    static CanonicalCache cache;
+    return cache;
+}
+
+} // namespace
+
 bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & path)
 {
     if (!settings.gitSourceImports)
@@ -151,15 +228,18 @@ bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & pat
     if (!location)
         return false;
     auto normal = location->lexically_normal();
-    std::error_code ec;
-    auto canonical = std::filesystem::weakly_canonical(normal, ec);
-    for (auto & r : settings.gitSourceRoots.get()) {
-        auto root = std::filesystem::path(r).lexically_normal();
-        std::error_code rec;
-        auto canonicalRoot = std::filesystem::weakly_canonical(root, rec);
-        if (pathWithin(normal, root) || (!ec && !rec && pathWithin(canonical, canonicalRoot)))
+    auto & cache = canonicalCache();
+    auto roots = cache.rootsFor(settings.gitSourceRoots.get());
+    // Lexically inside a root: no file system access needed.
+    for (auto & [root, _] : roots)
+        if (pathWithin(normal, root))
             return true;
-    }
+    auto canonical = cache.canonical(normal);
+    if (!canonical)
+        return false;
+    for (auto & [_, canonicalRoot] : roots)
+        if (canonicalRoot && pathWithin(*canonical, *canonicalRoot))
+            return true;
     return false;
 }
 

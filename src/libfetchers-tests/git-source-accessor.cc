@@ -6,6 +6,7 @@
 #include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/memory-source-accessor.hh"
 #include "nix/util/mounted-source-accessor.hh"
+#include "nix/util/file-system.hh"
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <gtest/gtest.h>
@@ -284,6 +285,38 @@ TEST_F(GitSourceImportTest, paths_inside_roots_never_fall_back)
     settings.gitSourceImports = false;
     settings.gitSourceRoots = Strings{"/roots/repo"};
     EXPECT_FALSE(isGitSourcePath(settings, path));
+}
+
+TEST_F(GitSourceImportTest, roots_and_leaves_match_through_symlinks)
+{
+    struct Located : MemorySourceAccessor
+    {
+        std::filesystem::path base;
+
+        std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+        {
+            return base / std::string(path.rel());
+        }
+    };
+
+    auto tmp = std::filesystem::path(createTempDir());
+    std::filesystem::create_directories(tmp / "real" / "dir");
+    std::filesystem::create_directories(tmp / "outside");
+    std::filesystem::create_directory_symlink(tmp / "real", tmp / "alias");
+    std::filesystem::create_directory_symlink(tmp / "real" / "dir", tmp / "outside" / "leaf");
+
+    auto located = make_ref<Located>();
+    located->addFile(CanonPath("file"), "contents");
+    SourcePath path{located, CanonPath("file")};
+
+    settings.gitSourceRoots = Strings{(tmp / "alias").string()}; // Root spelled through a symlink.
+    located->base = tmp / "real" / "dir";
+    EXPECT_TRUE(isGitSourcePath(settings, path));
+    located->base = tmp / "outside" / "leaf"; // An ancestor is a symlink into the root.
+    EXPECT_TRUE(isGitSourcePath(settings, path));
+    located->base = tmp / "outside";
+    EXPECT_FALSE(isGitSourcePath(settings, path));
+    std::filesystem::remove_all(tmp);
 }
 
 } // namespace nix
