@@ -293,6 +293,9 @@ TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
         ASSERT_TRUE(git);
         EXPECT_EQ(git->readFile(CanonPath(path.to_string())), "provided");
         EXPECT_EQ(git->lstat(CanonPath::root).type, SourceAccessor::tDirectory);
+        EXPECT_EQ( // Logical, not the relocated directory.
+            git->getSourceLocation(CanonPath(path.to_string())),
+            std::filesystem::path(store->printStorePath(path)));
         auto other = StorePath::parseGitBaseName(std::string(40, 'a'));
         writeFile(store->toRealPath(other), "unrecorded");
         EXPECT_THROW(git->readFile(CanonPath(other.to_string())), InvalidPath); // Present, not recorded.

@@ -139,6 +139,15 @@ struct LocalGitSourceAccessor : PosixSourceAccessor
         requireGitSource(path);
         return PosixSourceAccessor::readLink(path);
     }
+
+    /* The logical location (`/nix/git/<oid>/...`), not the relocated or
+       mounted directory behind it: a Git source path used as a source again
+       keeps its identity, and the physical directory (which may itself lie
+       inside a `git-source-roots` entry) never counts as a source location. */
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        return std::filesystem::path(store->gitSourceDir()) / path.rel();
+    }
 };
 
 std::shared_ptr<SourceAccessor> LocalFSStore::getGitSourceFSAccessor(bool requireValidPath)
