@@ -2934,7 +2934,9 @@ static void addPath(
         if (isGitSourcePath(state.fetchSettings, path.resolveSymlinks(SymlinkResolution::Ancestors))) {
             // Before expected-hash cache hits, context realization, or even
             // constructing a filter callback. Unsupported inputs never copy.
-            if (filterFun)
+            // git-source-ignore-filters (benchmarking only): the filtered
+            // source is the unfiltered one, same object ID.
+            if (filterFun && !state.fetchSettings.gitSourceIgnoreFilters)
                 throw Error("Git source imports do not support path filtering at '%s'", path);
             if (expectedHash || method != ContentAddressMethod::Raw::NixArchive)
                 throw Error("Git source imports do not support 'sha256' or 'recursive = false' in builtins.path");

@@ -430,6 +430,25 @@ TEST_F(TectonixGitSourceTest, filters_and_expected_hashes_fail_even_after_a_warm
         EXPECT_THROW(ctx->eval(expr, base), Error);
 }
 
+TEST_F(TectonixGitSourceTest, ignore_filters_resolves_filtered_imports_to_the_unfiltered_source)
+{
+    auto ctx = gitContext();
+    ctx->fetchSettings.gitSourceIgnoreFilters = true; // Benchmarking only.
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto unfiltered = std::string(ctx->eval("\"${./.}\"", base).string_view());
+    // The filter is never called: the result is the unfiltered Git object.
+    EXPECT_EQ(
+        ctx->eval("builtins.path { path = ./.; filter = p: t: throw \"called\"; }", base).string_view(), unfiltered);
+    EXPECT_EQ(ctx->eval("builtins.filterSource (p: t: false) ./.", base).string_view(), unfiltered);
+    EXPECT_EQ(
+        ctx->eval("builtins.path { path = ./.; name = \"x\"; filter = p: t: false; }", base).string_view(), unfiltered);
+    // Only filters are ignored.
+    EXPECT_THROW(
+        ctx->eval(
+            "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }", base),
+        Error);
+}
+
 TEST_F(TectonixGitSourceTest, dirty_legacy_zone_and_manifest_cannot_bypass_guards)
 {
     writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");

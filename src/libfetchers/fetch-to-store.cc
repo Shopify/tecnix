@@ -185,7 +185,7 @@ StorePath fetchToStore(
         // Check before fingerprinting or consulting either legacy cache:
         // fingerprints may hash dirty bytes, and cached NAR identities are
         // not Git identities. getGitObject records semantic source access.
-        if (filter)
+        if (filter && !settings.gitSourceIgnoreFilters)
             throw Error("Git source imports do not support path filtering at '%s'", path);
         if (method != ContentAddressMethod::Raw::NixArchive && method != ContentAddressMethod::Raw::Git)
             throw Error("Git source imports do not support flat/text ingestion at '%s'", path);

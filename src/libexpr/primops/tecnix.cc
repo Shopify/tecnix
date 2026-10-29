@@ -470,7 +470,9 @@ static TecnixArgs parseTecnixArgs(EvalState & state, const PosIdx pos, Value ** 
     // target/module results disjoint from otherwise identical NAR-mode results.
     if (state.fetchSettings.gitSourceImports)
         result.argsKey.insert(
-            0, "git-source-imports-v2:" + concatStringsSep("\x1f", state.fetchSettings.gitSourceRoots.get()) + ":");
+            0,
+            "git-source-imports-v2:" + concatStringsSep("\x1f", state.fetchSettings.gitSourceRoots.get())
+                + (state.fetchSettings.gitSourceIgnoreFilters ? ":ignore-filters:" : ":"));
     if (withTargets)
         result.targets = parseTecnixTargets(state, pos, attrs);
     return result;

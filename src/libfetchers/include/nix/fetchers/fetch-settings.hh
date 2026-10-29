@@ -109,6 +109,19 @@ struct Settings : public Config
           all fetcher results, uses ordinary Nix imports.
         )"};
 
+    Setting<bool> gitSourceIgnoreFilters{
+        this,
+        false,
+        "git-source-ignore-filters",
+        R"(
+          **Unsound; for benchmarking only.** With `git-source-imports`, treat a
+          filtered import inside `git-source-roots` (`builtins.path { filter }`,
+          and so `lib.cleanSourceWith` and `lib.fileset.toSource`) as the
+          unfiltered source: it resolves to the same Git object ID and path,
+          ignoring the filter, instead of failing. Derivations then see files
+          the filter excluded, and their hashes do not reflect the filter.
+        )"};
+
     Setting<std::string> gitSourceObjectResolver{
         this,
         "",
