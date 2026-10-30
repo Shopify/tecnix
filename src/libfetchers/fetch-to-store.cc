@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <optional>
 #include <vector>
+#ifndef _WIN32
+#  include <sys/stat.h>
+#endif
 
 namespace nix {
 
@@ -140,72 +143,117 @@ FetchToStoreThreadTotals getFetchToStoreThreadTotals()
     return fetchToStoreThreadTotals;
 }
 
-static bool pathWithin(const std::filesystem::path & path, const std::filesystem::path & root)
+/** `path` is `root` or below it; both normalized, absolute, no trailing '/'. */
+static bool stringWithin(std::string_view path, std::string_view root)
 {
-    auto rel = path.lexically_relative(root);
-    return !rel.empty() && *rel.begin() != "..";
+    if (root == "/")
+        return path.starts_with('/');
+    return path.starts_with(root) && (path.size() == root.size() || path[root.size()] == '/');
+}
+
+/** Absolute, and already what `lexically_normal` would produce (minus a trailing '/'). */
+static bool isNormalAbsolute(std::string_view s)
+{
+    if (!s.starts_with('/'))
+        return false;
+    if (s == "/")
+        return true;
+    if (s.ends_with('/'))
+        return false;
+    for (size_t i = 0; i < s.size();) {
+        auto next = s.find('/', i + 1);
+        auto component = s.substr(i + 1, (next == std::string_view::npos ? s.size() : next) - i - 1);
+        if (component.empty() || component == "." || component == "..")
+            return false;
+        if (next == std::string_view::npos)
+            break;
+        i = next;
+    }
+    return true;
+}
+
+static std::string normalizeAbsolute(std::string_view s)
+{
+    auto normal = std::filesystem::path(s).lexically_normal().string();
+    while (normal.size() > 1 && normal.ends_with('/'))
+        normal.pop_back();
+    return normal;
 }
 
 namespace {
 
-/* `weakly_canonical` stats every component, often on FUSE mounts, and
-   isGitSourcePath runs for every path coerced to the store. Canonicalize each
-   root list once, and directories once per process (evaluation treats the
-   file system as a snapshot). */
+/* isGitSourcePath runs for every path coerced to the store. Keep it to
+   string operations: canonicalize each root list once, and directories once
+   per process (evaluation treats the file system as a snapshot);
+   `weakly_canonical` stats every component, often on FUSE mounts. */
 struct CanonicalCache
 {
-    boost::concurrent_flat_map<
-        std::string,
-        std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>>
-        roots;
-    boost::concurrent_flat_map<std::string, std::optional<std::filesystem::path>> dirs;
-
-    std::optional<std::filesystem::path> canonicalDir(const std::filesystem::path & dir)
+    struct Root
     {
-        std::optional<std::optional<std::filesystem::path>> found;
-        dirs.cvisit(dir.native(), [&](auto & entry) { found = entry.second; });
+        std::string lexical;
+        std::optional<std::string> canonical;
+    };
+
+    boost::concurrent_flat_map<std::string, std::vector<Root>> roots;
+    boost::concurrent_flat_map<std::string, std::optional<std::string>> dirs;
+
+    std::optional<std::string> canonicalDir(const std::string & dir)
+    {
+        std::optional<std::optional<std::string>> found;
+        dirs.cvisit(dir, [&](auto & entry) { found = entry.second; });
         if (found)
             return *found;
         std::error_code ec;
         auto canonical = std::filesystem::weakly_canonical(dir, ec);
-        std::optional<std::filesystem::path> result;
+        std::optional<std::string> result;
         if (!ec)
-            result = std::move(canonical);
-        dirs.emplace(dir.native(), result);
+            result = normalizeAbsolute(canonical.string());
+        dirs.emplace(dir, result);
         return result;
     }
 
-    /* Same result as weakly_canonical(path): the parent's canonical form
-       plus the leaf, unless the leaf itself is a symlink. */
-    std::optional<std::filesystem::path> canonical(const std::filesystem::path & path)
+    /* Same result as weakly_canonical(path) for a normalized absolute path:
+       the parent's canonical form plus the leaf, unless the leaf itself is a
+       symlink (one lstat). */
+    std::optional<std::string> canonical(const std::string & path)
     {
-        if (!path.has_parent_path() || path.parent_path() == path || !path.has_filename())
+        if (path == "/")
             return canonicalDir(path);
-        std::error_code ec;
-        auto status = std::filesystem::symlink_status(path, ec);
-        if (!ec && std::filesystem::is_symlink(status)) {
+        auto slash = path.rfind('/');
+        auto parent = slash == 0 ? std::string("/") : path.substr(0, slash);
+        auto leaf = std::string_view(path).substr(slash + 1);
+#ifndef _WIN32
+        struct stat st;
+        bool symlink = ::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+#else
+        std::error_code sec;
+        bool symlink = std::filesystem::is_symlink(std::filesystem::symlink_status(path, sec));
+#endif
+        if (symlink) {
+            std::error_code ec;
             auto canonical = std::filesystem::weakly_canonical(path, ec);
-            return ec ? std::nullopt : std::optional{canonical};
+            return ec ? std::nullopt : std::optional{normalizeAbsolute(canonical.string())};
         }
-        auto parent = canonicalDir(path.parent_path());
-        if (!parent)
+        auto canonicalParent = canonicalDir(parent);
+        if (!canonicalParent)
             return std::nullopt;
-        return *parent / path.filename();
+        return (*canonicalParent == "/" ? std::string("/") : *canonicalParent + "/").append(leaf);
     }
 
     /* By value: concurrent_flat_map does not keep references stable. */
-    std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>
-    rootsFor(const Strings & rootStrings)
+    std::vector<Root> rootsFor(const Strings & rootStrings)
     {
         auto key = concatStringsSep("\x1f", rootStrings);
-        std::optional<std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>>> found;
+        std::optional<std::vector<Root>> found;
         roots.cvisit(key, [&](auto & entry) { found = entry.second; });
         if (found)
             return std::move(*found);
-        std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>> computed;
+        std::vector<Root> computed;
         for (auto & r : rootStrings) {
-            auto root = std::filesystem::path(r).lexically_normal();
-            computed.emplace_back(root, canonicalDir(root));
+            if (!std::filesystem::path(r).is_absolute())
+                continue; // EvalState rejects relative roots; never match them.
+            auto lexical = normalizeAbsolute(r);
+            computed.push_back({lexical, canonicalDir(lexical)});
         }
         roots.emplace(key, computed);
         return computed;
@@ -218,6 +266,26 @@ CanonicalCache & canonicalCache()
     return cache;
 }
 
+bool isGitSourceLocation(const fetchers::Settings & settings, std::string_view location)
+{
+    auto & cache = canonicalCache();
+    auto roots = cache.rootsFor(settings.gitSourceRoots.get());
+    auto normal = isNormalAbsolute(location) ? std::string(location) : normalizeAbsolute(location);
+    if (!normal.starts_with('/'))
+        return false;
+    // Lexically inside a root: no file system access needed.
+    for (auto & root : roots)
+        if (stringWithin(normal, root.lexical))
+            return true;
+    auto canonical = cache.canonical(normal);
+    if (!canonical)
+        return false;
+    for (auto & root : roots)
+        if (root.canonical && stringWithin(*canonical, *root.canonical))
+            return true;
+    return false;
+}
+
 } // namespace
 
 bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & path)
@@ -225,23 +293,20 @@ bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & pat
     if (!settings.gitSourceImports)
         return false;
     auto location = path.accessor->getSourceLocation(path.path);
-    if (!location)
-        return false;
-    auto normal = location->lexically_normal();
-    auto & cache = canonicalCache();
-    auto roots = cache.rootsFor(settings.gitSourceRoots.get());
-    // Lexically inside a root: no file system access needed.
-    for (auto & [root, _] : roots)
-        if (pathWithin(normal, root))
-            return true;
-    auto canonical = cache.canonical(normal);
-    if (!canonical)
-        return false;
-    for (auto & [_, canonicalRoot] : roots)
-        if (canonicalRoot && pathWithin(*canonical, *canonicalRoot))
-            return true;
-    return false;
+    return location && isGitSourceLocation(settings, location->native());
 }
+
+static std::pair<StorePath, Hash> fetchToStore2Impl(
+    const fetchers::Settings & settings,
+    Store & store,
+    const SourcePath & path,
+    FetchMode mode,
+    std::string_view name,
+    ContentAddressMethod method,
+    PathFilter * filter,
+    RepairFlag repair,
+    bool allowGitSource,
+    bool checkGitSource);
 
 StorePath fetchToStore(
     const fetchers::Settings & settings,
@@ -254,14 +319,19 @@ StorePath fetchToStore(
     RepairFlag repair,
     bool allowGitSource)
 {
-    if (allowGitSource && settings.gitSourceImports) {
+    std::optional<std::string> location;
+    if (allowGitSource && settings.gitSourceImports)
+        if (auto l = path.accessor->getSourceLocation(path.path))
+            location = l->native();
+    if (location) {
         // A Git source path used as a source again keeps its identity.
-        if (auto location = path.accessor->getSourceLocation(path.path))
-            if (auto existing = store.maybeParseStorePath(location->string());
+        auto gitDir = store.gitSourceDir();
+        if (stringWithin(*location, gitDir))
+            if (auto existing = store.maybeParseStorePath(*location);
                 existing && existing->isGit() && store.isValidPath(*existing))
                 return *existing;
     }
-    if (allowGitSource && isGitSourcePath(settings, path)) {
+    if (location && isGitSourceLocation(settings, *location)) {
         // Check before fingerprinting or consulting either legacy cache:
         // fingerprints may hash dirty bytes, and cached NAR identities are
         // not Git identities. getGitObject records semantic source access.
@@ -277,7 +347,8 @@ StorePath fetchToStore(
             return store.addGitSource(name, *source, repair);
         return StorePath::fromGitObject(source->oid);
     }
-    return fetchToStore2(settings, store, path, mode, name, method, filter, repair, allowGitSource).first;
+    // Already known not to be a Git source path; do not resolve its location again.
+    return fetchToStore2Impl(settings, store, path, mode, name, method, filter, repair, allowGitSource, false).first;
 }
 
 std::pair<StorePath, Hash> fetchToStore2(
@@ -291,10 +362,25 @@ std::pair<StorePath, Hash> fetchToStore2(
     RepairFlag repair,
     bool allowGitSource)
 {
+    return fetchToStore2Impl(settings, store, path, mode, name, method, filter, repair, allowGitSource, true);
+}
+
+static std::pair<StorePath, Hash> fetchToStore2Impl(
+    const fetchers::Settings & settings,
+    Store & store,
+    const SourcePath & path,
+    FetchMode mode,
+    std::string_view name,
+    ContentAddressMethod method,
+    PathFilter * filter,
+    RepairFlag repair,
+    bool allowGitSource,
+    bool checkGitSource)
+{
     // This API's callers may interpret the returned hash as a NAR hash.
     // Keep Git source import dispatch in the path-only API above; never
     // return an object ID in place of a requested NAR hash, even on a hit.
-    if (allowGitSource && isGitSourcePath(settings, path))
+    if (allowGitSource && checkGitSource && isGitSourcePath(settings, path))
         throw Error("NAR/content hash requests are unsupported with git-source-imports for '%s'", path);
 
     // Always call getFingerprint, even when a filter is present or the

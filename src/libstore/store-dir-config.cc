@@ -35,7 +35,14 @@ StorePath StoreDirConfig::parseStorePath(std::string_view path) const
 
 std::string StoreDirConfig::gitSourceDir() const
 {
-    return (std::filesystem::path(storeDir).parent_path() / "git").string();
+    // The store directory's sibling `git`. String operations only: this runs
+    // for every store path parsed or checked (`std::filesystem::path` splits
+    // its components on construction).
+    std::string_view dir = storeDir;
+    auto slash = dir.rfind('/');
+    if (slash == std::string_view::npos)
+        return "git";
+    return std::string(dir.substr(0, slash)) + "/git";
 }
 
 std::optional<StorePath> StoreDirConfig::maybeParseStorePath(std::string_view path) const
