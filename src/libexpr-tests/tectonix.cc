@@ -20,6 +20,7 @@
 #include <git2/index.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
+#include <sys/xattr.h>
 #include <thread>
 #include <mutex>
 #include <map>
@@ -335,6 +336,47 @@ TEST_F(TectonixGitSourceTest, worldtree_projection_uses_the_resolver_without_a_g
     EXPECT_EQ(accessor->getGitObject(CanonPath::root)->oid, expected);
     EXPECT_EQ(readFile(log), commitSha + ":areas/tools/dev\n" + commitSha + ":\n");
     EXPECT_FALSE(std::filesystem::exists(repoPath / "no-such-git-dir"));
+}
+
+TEST_F(TectonixGitSourceTest, worldtree_view_xattrs_supply_identities_without_the_resolver)
+{
+    auto mount = repoPath / "worldtree";
+    auto revision = mount / "tecnix" / commitSha;
+    std::filesystem::create_directories(revision / "W-000000");
+    std::ofstream(revision / "W-000000" / "manifest.json") << TEST_MANIFEST;
+    auto zone = revision / "W-000001"; // //areas/tools/dev
+    std::filesystem::create_directories(zone / "sub");
+    std::ofstream(zone / "zone.nix") << "{ }";
+    std::filesystem::create_symlink("zone.nix", zone / "link");
+    auto treeOid = std::string(40, 'b'), subOid = std::string(40, 'c'), blobOid = std::string(40, 'd');
+    auto set = [](const std::filesystem::path & p, const char * name, const std::string & value) {
+#ifdef __APPLE__
+        return ::setxattr(p.c_str(), name, value.data(), value.size(), 0, 0) == 0;
+#else
+        return ::setxattr(p.c_str(), name, value.data(), value.size(), 0) == 0;
+#endif
+    };
+    if (!set(zone, "user.worldtree.tree-oid", treeOid))
+        GTEST_SKIP() << "file system does not support user xattrs";
+    ASSERT_TRUE(set(zone / "sub", "user.worldtree.tree-oid", subOid));
+    ASSERT_TRUE(set(zone / "zone.nix", "user.worldtree.blob-oid", blobOid));
+
+    auto log = repoPath / ".git" / "resolver.log";
+    auto resolved = std::string(40, 'a');
+    auto resolver = fakeResolver("printf '%s\\n' \"$2\" >> '" + log.string() + "'\necho " + resolved);
+    auto ctx = std::make_unique<TectonixEvalContext>(repoPath, commitSha, false, mount, true);
+    ctx->evalSettings.tectonixGitDir = (repoPath / "no-such-git-dir").string();
+    ctx->fetchSettings.gitSourceObjectResolver = resolver.string();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto sha1 = [](const std::string & s) { return Hash::parseNonSRIUnprefixed(s, HashAlgorithm::SHA1); };
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, sha1(treeOid));
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/sub"))->oid, sha1(subOid));
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/zone.nix"))->oid, sha1(blobOid));
+    EXPECT_FALSE(std::filesystem::exists(log)); // No process for any of them.
+    // Where the view has no xattr, the resolver still answers.
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/link"))->oid, sha1(resolved)); // Symlink.
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools"))->oid, sha1(resolved));          // Synthesized.
+    EXPECT_EQ(readFile(log), "areas/tools/dev/link\nareas/tools\n");
 }
 
 TEST_F(TectonixGitSourceTest, invalid_or_failed_resolver_output_is_rejected)

@@ -794,6 +794,37 @@ struct WorldtreeFuseSourceAccessor : SourceAccessor
         return std::nullopt;
     }
 
+    /**
+     * Raw Git identity read from the projection's xattrs: one getxattr, no
+     * process. nullopt where the view carries none — synthesized zone
+     * ancestors, zones not projected, symlinks (getxattr would follow them)
+     * and files served without a blob oid — so callers fall back to the
+     * git-source-object-resolver.
+     */
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        auto z = resolveZone(key(path));
+        if (!z)
+            return std::nullopt;
+        auto physical = revisionRoot / z->zoneId;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(physical, ec))
+            return std::nullopt;
+        auto st = zoneAccessor(*z)->maybeLstat(zoneRelPath(*z));
+        if (!st)
+            return std::nullopt;
+        if (!z->rel.empty())
+            physical /= z->rel;
+        std::optional<Hash> oid;
+        if (st->type == tDirectory)
+            oid = tecnixReadWorldtreeOidXattr(physical, TECNIX_WORLDTREE_TREE_OID_XATTR);
+        else if (st->type == tRegular)
+            oid = tecnixReadWorldtreeOidXattr(physical, TECNIX_WORLDTREE_BLOB_OID_XATTR);
+        if (!oid)
+            return std::nullopt;
+        return GitObjectSource{.oid = *oid};
+    }
+
     /** Git blob fingerprint hashed from content; a blob oid is a pure
      * function of the bytes, so this reproduces what libgit2 reports. */
     std::string hashBlobFingerprint(const InZone & z, const Stat & st)
@@ -958,10 +989,19 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
                 accessor.location = std::filesystem::path(state.settings.tectonixCheckoutPath.get());
             else if (!state.settings.tectonixWorldtreeSocket.get().empty())
                 accessor.location = tecnixWorldtreeRevisionRoot(state.settings);
-            accessor.resolveGitObject = [resolver, sha, cwd, cache](const CanonPath & path) {
+            // A Worldtree revision view carries each object's ID as an xattr;
+            // read it directly and spawn the resolver only where it does not.
+            std::shared_ptr<SourceAccessor> worldtreeView;
+            if (!state.settings.tectonixWorldtreeSocket.get().empty())
+                worldtreeView = cleanAccessor.get_ptr();
+            accessor.resolveGitObject = [resolver, sha, cwd, cache, worldtreeView](const CanonPath & path) {
                 if (auto hit = get(*cache->lock(), path.rel()))
                     return GitObjectSource{.oid = *hit};
-                auto oid = runGitSourceObjectResolver(resolver, sha, path, cwd);
+                std::optional<Hash> fromView;
+                if (worldtreeView)
+                    if (auto source = worldtreeView->getGitObject(path))
+                        fromView = source->oid;
+                auto oid = fromView ? *fromView : runGitSourceObjectResolver(resolver, sha, path, cwd);
                 cache->lock()->insert_or_assign(std::string(path.rel()), oid);
                 return GitObjectSource{.oid = oid};
             };
