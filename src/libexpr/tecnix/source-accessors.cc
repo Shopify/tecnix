@@ -330,13 +330,15 @@ std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter
 {
     if (state.settings.tectonixWorldtreeSocket.get().empty())
         return {};
-    std::call_once(accessorData(state)->worldtreeUploadConnFlag, [&state]() {
-        accessorData(state)->worldtreeUploadConn_ = connectWorldtree(state);
-    });
-    auto conn = accessorData(state)->worldtreeUploadConn_;
-    if (!conn)
-        return {};
-    return [conn](bool isTree, std::string_view body) {
+    // Connect on the first upload only: evaluations that never write (e.g.
+    // historical --ref ones) must never touch the socket.
+    auto data = accessorData(state);
+    return [&state, data](bool isTree, std::string_view body) {
+        std::call_once(
+            data->worldtreeUploadConnFlag, [&state, data]() { data->worldtreeUploadConn_ = connectWorldtree(state); });
+        auto conn = data->worldtreeUploadConn_;
+        if (!conn)
+            throw Error("worldtree: no control connection for object uploads");
         std::lock_guard<std::mutex> lock(conn->mutex);
         return oidToHash(isTree ? conn->client.uploadTree(conn->ws, body) : conn->client.uploadBlob(conn->ws, body));
     };
