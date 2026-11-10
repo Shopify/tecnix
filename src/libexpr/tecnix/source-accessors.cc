@@ -326,6 +326,22 @@ static std::shared_ptr<WorldtreeConn> worldtreeControlConn(const EvalState & sta
     return accessorData(state)->worldtreeControlConn_;
 }
 
+std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter(const EvalState & state)
+{
+    if (state.settings.tectonixWorldtreeSocket.get().empty())
+        return {};
+    std::call_once(accessorData(state)->worldtreeUploadConnFlag, [&state]() {
+        accessorData(state)->worldtreeUploadConn_ = connectWorldtree(state);
+    });
+    auto conn = accessorData(state)->worldtreeUploadConn_;
+    if (!conn)
+        return {};
+    return [conn](bool isTree, std::string_view body) {
+        std::lock_guard<std::mutex> lock(conn->mutex);
+        return oidToHash(isTree ? conn->client.uploadTree(conn->ws, body) : conn->client.uploadBlob(conn->ws, body));
+    };
+}
+
 Hash getWorldTreeSha(const EvalState & state, std::string_view worldPath)
 {
     // The mutable root checkout needs its synthesized working-tree oid from the control

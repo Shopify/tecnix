@@ -114,6 +114,16 @@ static void prim_tecnixSource(EvalState & state, const PosIdx pos, Value ** args
     std::optional<std::filesystem::path> gitLocation;
     if (filtered && isGitSourcePath(state.fetchSettings, base)) {
         bool servable = !filtered->changed;
+        if (!servable) {
+            if (auto upload = getWorldtreeObjectWriter(state)) {
+                // Worldtree workspace: store the rewritten trees where its object
+                // index (`/nix/git`) serves them.
+                for (auto & [oid, body] : filtered->newTrees)
+                    if (upload(true, body) != oid)
+                        throw Error("filtered tree object for '%s' hashes differently in Worldtree", base);
+                servable = true;
+            }
+        }
         if (!servable && state.settings.tectonixWorldtreeSocket.get().empty()) {
             // Plain checkout: write the rewritten trees into the repository
             // (like `git add`: no ref or index change) for the materializer.
@@ -124,8 +134,6 @@ static void prim_tecnixSource(EvalState & state, const PosIdx pos, Value ** args
             gitRepo->flush();
             servable = true;
         }
-        // In a Worldtree workspace the provider computes filtered trees itself
-        // (filter_tree); until it does, the filtered view is imported ordinarily.
         if (servable)
             gitLocation = repo->getSourceLocation(*rel);
     }

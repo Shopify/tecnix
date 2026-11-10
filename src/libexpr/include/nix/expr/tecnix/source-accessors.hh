@@ -33,6 +33,13 @@ std::string readTecnixManifestUnrecorded(EvalState & state);
  */
 std::optional<CanonPath> getTecnixRepoRelPath(EvalState & state, const SourcePath & path);
 
+/**
+ * In a Worldtree workspace: store a Git object (a blob's bytes, or a tree payload
+ * without header) where Worldtree's object index serves it, returning its ID.
+ * Empty outside Worldtree.
+ */
+std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter(const EvalState & state);
+
 /** Route physical checkout paths through the pinned, dirty-checked Git accessor. */
 ref<SourceAccessor> makeGitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next);
 

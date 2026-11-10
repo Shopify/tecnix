@@ -1053,7 +1053,14 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
             if (!state.settings.tectonixWorldtreeSocket.get().empty())
                 worldtreeView = cleanAccessor.get_ptr();
             accessor.objectAlgo = commitHash.algo;
-            if (state.settings.tectonixWorldtreeSocket.get().empty()) {
+            if (auto upload = getWorldtreeObjectWriter(state)) {
+                // Worldtree workspace: snapshots go into Worldtree's local object
+                // store (scoped.upload_blob/upload_tree), served by `tecnix/objects`.
+                accessor.writeGitObject = [upload](bool isTree, const Hash & oid, std::string_view body) {
+                    if (upload(isTree, body) != oid)
+                        throw Error("snapshot object '%s' hashes differently in Worldtree", oid.gitRev());
+                };
+            } else if (state.settings.tectonixWorldtreeSocket.get().empty()) {
                 // Plain checkout: snapshots go into the repository (like `git
                 // add`: no ref or index change), where the materializer reads.
                 // Worldtree workspaces get them from Worldtree's `snapshot`.
