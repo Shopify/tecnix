@@ -622,6 +622,17 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
         return toHash(oid);
     }
 
+    Hash writeBlob(std::string_view bytes) override
+    {
+        ObjectDb odb;
+        if (git_repository_odb(Setter(odb), *this))
+            throw GitError("getting Git object database");
+        git_oid oid;
+        if (git_odb_write(&oid, odb.get(), bytes.data(), bytes.size(), GIT_OBJECT_BLOB))
+            throw GitError("writing Git blob object");
+        return toHash(oid);
+    }
+
     bool hasObject(const Hash & oid_) override
     {
         auto oid = hashToOID(oid_);

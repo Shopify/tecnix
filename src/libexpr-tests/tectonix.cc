@@ -11,6 +11,7 @@
 #include "nix/fetchers/git-utils.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
 
 #include <git2/global.h>
 #include <git2/repository.h>
@@ -226,14 +227,15 @@ TEST_F(TectonixTest, gitObjectSource_matches_the_pinned_tree)
     }
 }
 
-TEST_F(TectonixTest, gitObjectSource_rejects_dirty_paths_and_ancestors)
+TEST_F(TectonixTest, gitObjectSource_is_absent_for_dirty_paths_without_a_snapshot_writer)
 {
     writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
     writeFile("areas/tools/dev/new.txt", "untracked");
     std::filesystem::remove(repoPath / "areas/tools/dev/README.md");
-    auto ctx = createTectonixContext(true);
+    auto ctx = createTectonixContext(true); // Not Git-source mode: no snapshot writer.
     auto accessor = getTecnixRepoAccessor(*ctx->state);
 
+    // Dirty bytes have no Git identity here; callers import them ordinarily.
     for (auto path : {
              CanonPath("areas/tools/dev/zone.nix"),
              CanonPath("areas/tools/dev/new.txt"),
@@ -241,21 +243,11 @@ TEST_F(TectonixTest, gitObjectSource_rejects_dirty_paths_and_ancestors)
              CanonPath("areas/tools/dev"),
              CanonPath("areas/tools"),
              CanonPath::root,
-         }) {
-        try {
-            accessor->getGitObject(path);
-            FAIL() << "accepted dirty Git source " << path;
-        } catch (Error & e) {
-            EXPECT_THAT(e.msg(), testing::HasSubstr("do not support dirty path"));
-            EXPECT_THAT(e.msg(), testing::HasSubstr("TODO: snapshot dirty sources into Git"));
-        }
-    }
+             CanonPath("areas/tools/dev/zone.nix/child"),
+         })
+        EXPECT_FALSE(accessor->getGitObject(path)) << path;
     EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec/zone.nix")));
     EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec")));
-    EXPECT_THROW(accessor->getGitObject(CanonPath("areas/tools/dev/zone.nix/child")), Error);
-
-    // This first slice adds an explicit identity query, not a global change
-    // to existing dirty-read semantics. The opt-in evaluator guard follows.
     EXPECT_EQ(accessor->readFile(CanonPath("areas/tools/dev/zone.nix")), "{ changed = true; }");
 }
 
@@ -412,31 +404,100 @@ TEST_F(TectonixGitSourceTest, literals_and_builtins_path_use_git_addresses)
     EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), dirExpected);
 }
 
-TEST_F(TectonixGitSourceTest, dirty_reads_stats_and_imports_fail)
+/* libgit2 helpers for the expected IDs of snapshot objects. */
+static Hash toNixHash(const git_oid & oid)
 {
+    char hex[41];
+    git_oid_tostr(hex, sizeof(hex), &oid);
+    return Hash::parseNonSRIUnprefixed(hex, HashAlgorithm::SHA1);
+}
+
+/* Git's blob framing: SHA-1 of "blob <size>\0<bytes>". */
+static git_oid blobOid(std::string_view bytes)
+{
+    auto object = fmt("blob %d", bytes.size()) + std::string(1, '\0') + std::string(bytes);
+    auto hex = hashString(HashAlgorithm::SHA1, object).gitRev();
+    git_oid oid;
+    EXPECT_EQ(git_oid_fromstr(&oid, hex.c_str()), 0);
+    return oid;
+}
+
+/* `tree` at `rel` (a directory of the committed tree) with entries replaced or added. */
+static git_oid treeWith(
+    git_repository * repo,
+    const std::string & commitSha,
+    const std::string & rel,
+    const std::vector<std::tuple<std::string, git_oid, git_filemode_t>> & entries)
+{
+    git_oid commitOid;
+    EXPECT_EQ(git_oid_fromstr(&commitOid, commitSha.c_str()), 0);
+    git_commit * commit = nullptr;
+    EXPECT_EQ(git_commit_lookup(&commit, repo, &commitOid), 0);
+    git_tree * root = nullptr;
+    EXPECT_EQ(git_commit_tree(&root, commit), 0);
+    git_tree_entry * entry = nullptr;
+    EXPECT_EQ(git_tree_entry_bypath(&entry, root, rel.c_str()), 0);
+    git_tree * tree = nullptr;
+    EXPECT_EQ(git_tree_lookup(&tree, repo, git_tree_entry_id(entry)), 0);
+    git_treebuilder * builder = nullptr;
+    EXPECT_EQ(git_treebuilder_new(&builder, repo, tree), 0);
+    for (auto & [name, oid, mode] : entries)
+        EXPECT_EQ(git_treebuilder_insert(nullptr, builder, name.c_str(), &oid, mode), 0);
+    git_oid out;
+    EXPECT_EQ(git_treebuilder_write(&out, builder), 0);
+    git_treebuilder_free(builder);
+    git_tree_free(tree);
+    git_tree_entry_free(entry);
+    git_tree_free(root);
+    git_commit_free(commit);
+    return out;
+}
+
+TEST_F(TectonixGitSourceTest, dirty_paths_are_snapshotted_into_git_objects)
+{
+    std::string committedDev;
+    {
+        auto ctx = gitContext();
+        committedDev = std::string(
+            ctx->eval("\"${./.}\"", ctx->state->rootPath((repoPath / "areas/tools/dev").string())).string_view());
+    }
     writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
     auto ctx = gitContext();
     auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
-    for (auto expr : {
-             "builtins.readFile ./zone.nix",
-             "builtins.pathExists ./zone.nix",
-             "builtins.readDir ./.",
-             "\"${./zone.nix}\"",
-             "\"${./.}\"",
-         }) {
-        try {
-            ctx->eval(expr, base);
-            FAIL() << "accepted dirty read: " << expr;
-        } catch (Error & e) {
-            EXPECT_THAT(e.msg(), testing::HasSubstr("TODO: snapshot dirty sources into Git"));
-        }
-    }
-    auto accessor = getTecnixRepoAccessor(*ctx->state);
-    EXPECT_THROW(accessor->getFingerprint(CanonPath("areas/tools/dev")), Error);
+    // Reads see the dirty bytes.
+    EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ changed = true; }");
+    EXPECT_TRUE(ctx->eval("builtins.pathExists ./zone.nix", base).boolean());
+    // Imports are the Git objects of what the accessor shows.
+    git_repository * repo = nullptr;
+    ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+    auto blob = blobOid("{ changed = true; }");
+    auto tree = treeWith(repo, commitSha, "areas/tools/dev", {{"zone.nix", blob, GIT_FILEMODE_BLOB}});
+    git_repository_free(repo);
+    EXPECT_EQ(
+        ctx->eval("\"${./zone.nix}\"", base).string_view(),
+        ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(blob))));
+    EXPECT_EQ(
+        ctx->eval("\"${./.}\"", base).string_view(),
+        ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(tree))));
+    // Written into the repository (like `git add`) for the materializer.
+    EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(toNixHash(blob)));
+    EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(toNixHash(tree)));
+    EXPECT_NO_THROW(getTecnixRepoAccessor(*ctx->state)->getFingerprint(CanonPath("areas/tools/dev")));
     EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
+    // A filter that excludes the edited file gives the clean filtered tree.
+    auto cleanFiltered = std::string(
+        gitContext()->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", base).string_view());
+    writeFile("areas/tools/dev/README.md", "edited");
+    EXPECT_EQ(
+        gitContext()->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", base).string_view(),
+        cleanFiltered);
+    // Reverting the edits gives the committed identity again.
+    writeFile("areas/tools/dev/zone.nix", "{ }");
+    writeFile("areas/tools/dev/README.md", "Dev zone");
+    EXPECT_EQ(gitContext()->eval("\"${./.}\"", base).string_view(), committedDev);
 }
 
-TEST_F(TectonixGitSourceTest, canonical_checkout_alias_cannot_bypass_dirty_reads)
+TEST_F(TectonixGitSourceTest, canonical_checkout_alias_sees_dirty_bytes)
 {
     auto aliasDir = createTempDir();
     AutoDelete deleteAlias(aliasDir, true);
@@ -446,21 +507,44 @@ TEST_F(TectonixGitSourceTest, canonical_checkout_alias_cannot_bypass_dirty_reads
     auto ctx = std::make_unique<TectonixEvalContext>(alias, commitSha, true, std::filesystem::path{}, true);
     auto physical = std::filesystem::canonical(repoPath) / "areas/tools/dev";
     auto base = ctx->state->rootPath(physical.string());
-    EXPECT_THROW(ctx->eval("builtins.readFile ./zone.nix", base), Error);
-    EXPECT_THROW(ctx->eval("\"${./zone.nix}\"", base), Error);
+    // The canonical spelling maps to the same dirty-aware accessor: never the committed bytes.
+    EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ changed = true; }");
+    EXPECT_EQ(
+        ctx->eval("\"${./zone.nix}\"", base).string_view(),
+        ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(blobOid("{ changed = true; }")))));
     EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
 }
 
-TEST_F(TectonixGitSourceTest, newly_added_directories_do_not_fall_back_to_the_disk_overlay)
+TEST_F(TectonixGitSourceTest, newly_added_directories_are_part_of_the_snapshot)
 {
     createDir("areas/tools/dev/new");
     writeFile("areas/tools/dev/new/file", "untracked");
     auto ctx = gitContext();
-    EXPECT_THROW(getTecnixRepoAccessor(*ctx->state)->maybeLstat(CanonPath("areas/tools/dev/new")), Error);
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    EXPECT_EQ(accessor->maybeLstat(CanonPath("areas/tools/dev/new"))->type, SourceAccessor::tDirectory);
+
+    git_repository * repo = nullptr;
+    ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+    git_treebuilder * builder = nullptr;
+    ASSERT_EQ(git_treebuilder_new(&builder, repo, nullptr), 0);
+    auto file = blobOid("untracked");
+    ASSERT_EQ(git_treebuilder_insert(nullptr, builder, "file", &file, GIT_FILEMODE_BLOB), 0);
+    git_oid newDir;
+    ASSERT_EQ(git_treebuilder_write(&newDir, builder), 0);
+    git_treebuilder_free(builder);
+    auto dev = treeWith(repo, commitSha, "areas/tools/dev", {{"new", newDir, GIT_FILEMODE_TREE}});
+    git_repository_free(repo);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/new"))->oid, toNixHash(newDir));
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, toNixHash(dev));
 }
 
 TEST_F(TectonixGitSourceTest, filters_hashes_and_flat_imports_are_ordinary_store_paths)
 {
+    // builtins.path's ordinary branch follows the global read-only flag: only
+    // compute store paths, the dummy store cannot hold any.
+    auto oldReadOnly = settings.readOnlyMode;
+    settings.readOnlyMode = true;
+    Finally restoreReadOnly([&]() { settings.readOnlyMode = oldReadOnly; });
     auto ctx = gitContext();
     auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
     auto plain = std::string(ctx->eval("\"${./.}\"", base).string_view());
@@ -579,6 +663,11 @@ TEST_F(TectonixGitSourceTest, tecnixSource_filters_into_a_git_tree)
 
 TEST_F(TectonixTest, tecnixSource_without_git_sources_is_an_ordinary_filtered_import)
 {
+    // builtins.path's ordinary branch follows the global read-only flag: only
+    // compute store paths, the dummy store cannot hold any.
+    auto oldReadOnly = settings.readOnlyMode;
+    settings.readOnlyMode = true;
+    Finally restoreReadOnly([&]() { settings.readOnlyMode = oldReadOnly; });
     auto ctx = createTectonixContext(true);
     auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
     auto filtered =
@@ -596,13 +685,17 @@ TEST_F(TectonixTest, tecnixSource_without_git_sources_is_an_ordinary_filtered_im
     EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = /no-such-world-path; }", base), Error);
 }
 
-TEST_F(TectonixGitSourceTest, dirty_legacy_zone_and_manifest_cannot_bypass_guards)
+TEST_F(TectonixGitSourceTest, dirty_manifest_and_zone_are_read_and_snapshotted)
 {
     writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    {
+        auto ctx = gitContext();
+        // A dirty zone is snapshotted like any other source, not refused.
+        EXPECT_NO_THROW(getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev"));
+    }
     writeFile(".meta/manifest.json", "{}");
     auto ctx = gitContext();
-    EXPECT_THROW(getManifestContent(*ctx->state), Error);
-    EXPECT_THROW(getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev"), Error);
+    EXPECT_EQ(getManifestContent(*ctx->state), "{}"); // What the checkout shows, as in every mode.
 }
 
 TEST_F(TectonixGitSourceTest, lazy_zone_devirtualization_uses_the_shared_git_dispatch)

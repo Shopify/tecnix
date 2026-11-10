@@ -19,6 +19,7 @@
 #include "nix/util/file-system.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/file-descriptor.hh"
+#include "nix/util/git.hh"
 #include "nix/util/hash.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
@@ -332,19 +333,32 @@ struct TecnixSourceAccessor : SourceAccessor
      * without materializing a std::string per read/stat. */
     using DirtyPathSet = boost::unordered_flat_set<std::string, StringViewHash, std::equal_to<>>;
 
+    using SourceAccessor::readFile;
+
     ref<SourceAccessor> clean, disk;
     std::optional<GitCleanFingerprints> git;
     std::string repoPrefix;
     DirtyPathSet dirtyFiles, dirtyDirs;
-    bool rejectDirtyReads;
     /** Git-source-imports identity source; empty outside that mode. */
     std::function<GitObjectSource(const CanonPath &)> resolveGitObject;
+    /**
+     * Writes snapshot objects (dirty bytes as blobs, rebuilt trees) where the
+     * Git source provider can serve them; empty if it cannot (then dirty
+     * paths have no Git identity and are imported ordinarily).
+     */
+    std::function<void(bool isTree, const Hash & oid, std::string_view body)> writeGitObject;
+    std::function<void()> flushGitObjects;
+    HashAlgorithm objectAlgo = HashAlgorithm::SHA1;
     /** Checkout or Worldtree revision root, for `git-source-roots` matching. */
     std::optional<std::filesystem::path> location;
 
     std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
     {
         if (!location)
+            return std::nullopt;
+        // A dirty path without a snapshot writer has no Git identity: report
+        // no location so it is imported as an ordinary store path.
+        if (!writeGitObject && dirtyAffects(path))
             return std::nullopt;
         return path.isRoot() ? *location : *location / std::string(path.rel());
     }
@@ -354,14 +368,12 @@ struct TecnixSourceAccessor : SourceAccessor
         ref<SourceAccessor> disk,
         std::optional<GitCleanFingerprints> git,
         std::string repoPrefix,
-        DirtyPathSet && dirtyFiles,
-        bool rejectDirtyReads)
+        DirtyPathSet && dirtyFiles)
         : clean(std::move(clean))
         , disk(std::move(disk))
         , git(std::move(git))
         , repoPrefix(std::move(repoPrefix))
         , dirtyFiles(std::move(dirtyFiles))
-        , rejectDirtyReads(rejectDirtyReads)
     {
         for (auto & f : this->dirtyFiles) {
             debug("TecnixSourceAccessor: dirty file: '%s'", f);
@@ -431,15 +443,6 @@ struct TecnixSourceAccessor : SourceAccessor
      */
     std::optional<Stat> maybeLstat(const CanonPath & path) override
     {
-        if (rejectDirtyReads) {
-            requireCleanGitPath(path, false);
-            auto s = clean->maybeLstat(path);
-            // A new directory may only appear in dirtyDirs, not dirtyFiles.
-            // Never expose it through the ordinary disk-overlay fallback.
-            if (!s)
-                requireCleanGitPath(path, true);
-            return s;
-        }
         std::optional<Stat> s;
         if (path.isRoot())
             s = clean->maybeLstat(path);
@@ -455,8 +458,6 @@ struct TecnixSourceAccessor : SourceAccessor
 
     void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
     {
-        if (rejectDirtyReads)
-            requireCleanGitPath(path, false);
         if (dumpPathDepth == 0)
             trackAccess(path);
         return (isDirty(path) ? disk : clean)->readFile(path, sink, sizeCallback);
@@ -471,8 +472,6 @@ struct TecnixSourceAccessor : SourceAccessor
 
     std::string readLink(const CanonPath & path) override
     {
-        if (rejectDirtyReads)
-            requireCleanGitPath(path, false);
         if (dumpPathDepth == 0)
             trackAccess(path);
         return (isDirty(path) ? disk : clean)->readLink(path);
@@ -480,34 +479,107 @@ struct TecnixSourceAccessor : SourceAccessor
 
     std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
     {
-        if (rejectDirtyReads)
-            requireCleanGitPath(path, true);
         return (isDirty(path) ? disk : clean)->getPhysicalPath(path);
     }
 
-    void requireCleanGitPath(const CanonPath & path, bool includeDescendants)
+    /** `path` is dirty, below a dirty file, or has dirty descendants. */
+    bool dirtyAffects(const CanonPath & path) const
     {
-        // TODO: snapshot dirty sources into Git before evaluation. Never
-        // substitute the committed ID for bytes supplied by the dirty overlay.
-        auto dirty = includeDescendants && dirtyDirs.contains(path.rel());
+        if (dirtyDirs.contains(path.rel()))
+            return true;
         for (auto ancestor = path;; ancestor.pop()) {
-            dirty |= dirtyFiles.contains(ancestor.rel());
+            if (dirtyFiles.contains(ancestor.rel()))
+                return true;
             if (ancestor.isRoot())
-                break;
+                return false;
         }
-        if (dirty)
-            throw Error(
-                "Git source imports do not support dirty path '%s'; TODO: snapshot dirty sources into Git before evaluation",
-                showPath(path));
+    }
+
+    std::optional<Hash> cleanIdentity(const CanonPath & path)
+    {
+        if (resolveGitObject)
+            return resolveGitObject(path).oid;
+        if (auto source = clean->getGitObject(path))
+            return source->oid;
+        return std::nullopt;
+    }
+
+    /**
+     * The Git object of what this accessor shows at `path` (clean tree plus
+     * dirty overlay). Dirty bytes become blobs and affected directories are
+     * rebuilt; clean subtrees keep their committed IDs. Directories that end
+     * up empty are dropped, as Git has no empty trees.
+     */
+    std::optional<Hash> snapshot(const CanonPath & path, const ExperimentalFeatureSettings & xp)
+    {
+        if (!dirtyAffects(path))
+            return cleanIdentity(path);
+        auto st = maybeLstat(path);
+        if (!st)
+            return std::nullopt; // Deleted.
+        if (st->type == tDirectory) {
+            git::Tree tree;
+            for (auto & [name, _] : readDirectory(path)) {
+                auto child = path / name;
+                auto childSt = maybeLstat(child);
+                if (!childSt)
+                    continue;
+                auto oid = snapshot(child, xp);
+                if (!oid)
+                    return std::nullopt;
+                if (childSt->type == tDirectory) {
+                    if (*oid == emptyTree(xp))
+                        continue;
+                    tree.insert_or_assign(name + "/", git::TreeEntry{.mode = git::Mode::Directory, .hash = *oid});
+                } else
+                    tree.insert_or_assign(
+                        name,
+                        git::TreeEntry{
+                            .mode = childSt->type == tSymlink ? git::Mode::Symlink
+                                    : childSt->isExecutable   ? git::Mode::Executable
+                                                              : git::Mode::Regular,
+                            .hash = *oid});
+            }
+            StringSink object;
+            git::dumpTree(tree, object, xp);
+            auto oid = hashString(objectAlgo, object.s);
+            writeGitObject(true, oid, std::string_view(object.s).substr(object.s.find('\0') + 1));
+            return oid;
+        }
+        auto bytes = st->type == tSymlink ? readLink(path) : readFile(path);
+        HashSink sink(objectAlgo);
+        sink(fmt("blob %d", bytes.size()));
+        sink(std::string_view("\0", 1));
+        sink(bytes);
+        auto oid = sink.finish().hash;
+        writeGitObject(false, oid, bytes);
+        return oid;
+    }
+
+    Hash emptyTree(const ExperimentalFeatureSettings & xp)
+    {
+        StringSink object;
+        git::dumpTree({}, object, xp);
+        return hashString(objectAlgo, object.s);
     }
 
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
     {
         trackAccess(path);
-        requireCleanGitPath(path, true);
-        if (resolveGitObject)
-            return resolveGitObject(path);
-        return clean->getGitObject(path);
+        if (!dirtyAffects(path)) {
+            auto oid = cleanIdentity(path);
+            return oid ? std::optional<GitObjectSource>(GitObjectSource{.oid = *oid}) : std::nullopt;
+        }
+        if (!writeGitObject)
+            return std::nullopt;
+        ExperimentalFeatureSettings xp;
+        xp.experimentalFeatures = {Xp::GitHashing};
+        auto oid = snapshot(path, xp);
+        if (flushGitObjects)
+            flushGitObjects();
+        if (!oid)
+            return std::nullopt;
+        return GitObjectSource{.oid = *oid};
     }
 
     /** The fingerprint of `path` in the clean tree, before the dirty overlay. */
@@ -533,8 +605,6 @@ struct TecnixSourceAccessor : SourceAccessor
      */
     std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
     {
-        if (rejectDirtyReads)
-            requireCleanGitPath(path, true);
         trackAccess(path);
 
         auto rel = path.isRoot() ? std::string{} : std::string(path.rel());
@@ -581,8 +651,6 @@ struct TecnixSourceAccessor : SourceAccessor
 
     DirEntries readDirectory(const CanonPath & path) override
     {
-        if (rejectDirtyReads)
-            requireCleanGitPath(path, true);
         if (dumpPathDepth == 0)
             trackAccess(path);
 
@@ -964,20 +1032,10 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
                 dirtyFiles.insert(std::move(path));
 
             tecnixData(state)->tecnixRepoAccessor = make_ref<TecnixSourceAccessor>(
-                cleanAccessor,
-                makeFSSourceAccessor(checkoutPath),
-                gitFingerprints,
-                "",
-                std::move(dirtyFiles),
-                state.fetchSettings.gitSourceImports);
+                cleanAccessor, makeFSSourceAccessor(checkoutPath), gitFingerprints, "", std::move(dirtyFiles));
         } else {
             tecnixData(state)->tecnixRepoAccessor = make_ref<TecnixSourceAccessor>(
-                cleanAccessor,
-                cleanAccessor,
-                gitFingerprints,
-                "",
-                TecnixSourceAccessor::DirtyPathSet{},
-                state.fetchSettings.gitSourceImports);
+                cleanAccessor, cleanAccessor, gitFingerprints, "", TecnixSourceAccessor::DirtyPathSet{});
         }
         if (state.fetchSettings.gitSourceImports) {
             // Identities are immutable for the pinned commit; cache per path.
@@ -994,6 +1052,23 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
             std::shared_ptr<SourceAccessor> worldtreeView;
             if (!state.settings.tectonixWorldtreeSocket.get().empty())
                 worldtreeView = cleanAccessor.get_ptr();
+            accessor.objectAlgo = commitHash.algo;
+            if (state.settings.tectonixWorldtreeSocket.get().empty()) {
+                // Plain checkout: snapshots go into the repository (like `git
+                // add`: no ref or index change), where the materializer reads.
+                // Worldtree workspaces get them from Worldtree's `snapshot`.
+                auto repo = getWorldRepo(state);
+                auto lock = std::make_shared<std::mutex>(); // Parallel evaluation; libgit2's mempack is not.
+                accessor.writeGitObject = [repo, lock](bool isTree, const Hash & oid, std::string_view body) {
+                    std::lock_guard guard(*lock);
+                    if ((isTree ? repo->writeTree(body) : repo->writeBlob(body)) != oid)
+                        throw Error("snapshot object '%s' hashes differently in the repository", oid.gitRev());
+                };
+                accessor.flushGitObjects = [repo, lock]() {
+                    std::lock_guard guard(*lock);
+                    repo->flush();
+                };
+            }
             accessor.resolveGitObject = [resolver, sha, cwd, cache, worldtreeView](const CanonPath & path) {
                 if (auto hit = get(*cache->lock(), path.rel()))
                     return GitObjectSource{.oid = *hit};

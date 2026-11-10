@@ -159,3 +159,15 @@ grep -Fx "$blob" "$repo/.git/cleanups"
 grep -Fx "$tree" "$repo/.git/cleanups"
 [[ ! -e "$NIX_STATE_DIR/git-source-materializations/$(basename "$blob")" ]]
 [[ ! -e "$NIX_STATE_DIR/git-source-materializations/$(basename "$tree")" ]]
+
+# Dirty sources are snapshotted into Git objects of their current bytes (like
+# `git add`, without touching refs or the index) and go through the same path.
+echo changed > "$repo/source/blob"
+expectedTree=$(cd "$repo" && GIT_INDEX_FILE="$TEST_ROOT/snapshot-index" git add -A source \
+    && GIT_INDEX_FILE="$TEST_ROOT/snapshot-index" git write-tree --prefix=source/)
+dirtyTree=$(import_path source)
+[[ $dirtyTree == "$(dirname "$NIX_STORE_DIR")/git/$expectedTree" ]]
+[[ $(cat "$dirtyTree/blob") == changed ]] # The materializer serves the snapshot from the repository.
+[[ -z $(git -C "$repo" diff --cached --name-only) ]] # The index is untouched.
+git -C "$repo" checkout -- source/blob
+[[ $(import_path source) == "$(dirname "$NIX_STORE_DIR")/git/$treeOid" ]] # Reverted: the committed tree.

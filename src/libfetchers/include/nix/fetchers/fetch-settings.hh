@@ -86,8 +86,9 @@ struct Settings : public Config
         "git-source-imports",
         R"(
           Address source paths by existing raw Git tree/blob IDs instead of NAR
-          hashes. Requires the `git-hashing` experimental feature. Dirty sources fail
-          rather than falling back to copying. Filtered imports (`builtins.path` with
+          hashes. Requires the `git-hashing` experimental feature. Dirty sources are
+          snapshotted into Git objects of their current bytes where the Git source
+          provider can serve them, and imported ordinarily otherwise. Filtered imports (`builtins.path` with
           `filter`, `builtins.filterSource`), `sha256`, `recursive = false` and
           NAR-hash requests are ordinary store paths.
 
@@ -107,7 +108,7 @@ struct Settings : public Config
           is no default. A path is inside a root if its location (after resolving
           symlinks) is within one: physical paths by path, Tecnix World paths by
           their checkout or Worldtree view. Inside a root, plain imports are Git
-          objects and dirty sources fail; filtered, `sha256`, flat and NAR-hash
+          objects (dirty ones snapshotted); filtered, `sha256`, flat and NAR-hash
           requests are ordinary store paths. Everything outside the roots,
           including all fetcher results, uses ordinary Nix imports.
         )"};

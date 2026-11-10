@@ -139,6 +139,12 @@ struct GitRepo
         throw Error("this Git repository does not support writing tree objects");
     }
 
+    /** Like `writeTree`, for a blob (its bytes). */
+    virtual Hash writeBlob(std::string_view bytes)
+    {
+        throw Error("this Git repository does not support writing blob objects");
+    }
+
     /** Get the SHA of a subtree entry within a tree object */
     virtual Hash getSubtreeSha(const Hash & treeSha, const std::string & entryName) = 0;
 
