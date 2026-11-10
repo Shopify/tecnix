@@ -220,8 +220,28 @@ TEST_F(GitSourceImportTest, copy_requires_the_dedicated_store_operation)
 
 TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_are_ordinary_imports)
 {
-    auto source = make_ref<IdentityAccessor>();
+    // Inside the roots, with a Git identity available.
+    struct Located : MemorySourceAccessor
+    {
+        size_t lookups = 0;
+
+        std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+        {
+            return std::filesystem::path("/roots/repo") / std::string(path.rel());
+        }
+
+        std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+        {
+            lookups++;
+            return GitObjectSource{
+                .oid = Hash::parseNonSRIUnprefixed("1111111111111111111111111111111111111111", HashAlgorithm::SHA1)};
+        }
+    };
+
+    auto source = make_ref<Located>();
+    source->addFile(CanonPath("dir/file"), "contents");
     SourcePath path{source, CanonPath("dir")};
+    ASSERT_TRUE(isGitSourcePath(settings, path));
     bool filtered = false;
     PathFilter filter = [&](const std::string &) {
         filtered = true;
@@ -237,9 +257,10 @@ TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_are_ordinar
     auto [narPath, narHash] = fetchToStore2(settings, *store, path, FetchMode::DryRun);
     EXPECT_FALSE(narPath.isGit());
     EXPECT_EQ(narHash.algo, HashAlgorithm::SHA256); // A real NAR hash, never an object ID.
-    EXPECT_EQ(source->lookups, 0);                  // Git identity was never consulted.
+    EXPECT_EQ(source->lookups, 0u);                 // Git identity was never consulted.
     // A plain import is still the Git object.
     EXPECT_TRUE(fetchToStore(settings, *store, path, FetchMode::DryRun).isGit());
+    EXPECT_EQ(source->lookups, 1u);
 }
 
 TEST_F(GitSourceImportTest, paths_outside_roots_use_ordinary_imports)
@@ -271,7 +292,8 @@ TEST_F(GitSourceImportTest, paths_inside_roots_never_fall_back)
     SourcePath path{located, CanonPath("file")};
     EXPECT_TRUE(isGitSourcePath(settings, path));                                 // Normalized before matching.
     EXPECT_THROW(fetchToStore(settings, *store, path, FetchMode::DryRun), Error); // No Git identity.
-    EXPECT_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun), Error);
+    // A NAR-hash request is an ordinary import, inside the roots too.
+    EXPECT_FALSE(fetchToStore2(settings, *store, path, FetchMode::DryRun).first.isGit());
     // Fetcher results never use Git addressing, even inside a root.
     EXPECT_FALSE(fetchToStore(
                      settings,
