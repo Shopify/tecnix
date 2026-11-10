@@ -67,6 +67,29 @@ Goal::Co PathSubstitutionGoal::init()
     if (storePath.isGit()) {
         if (worker.store.provideGitSource(storePath))
             co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
+        /* Not in Worldtree: a filtered tree may be reproducible from a
+           recipe a binary cache publishes. A wrong recipe is an error. */
+        if (worker.store.hasGitSourceProvider())
+            for (const auto & sub : worker.getSubstituters()) {
+                std::optional<GitSourceRecipe> recipe;
+                try {
+                    recipe = sub->queryGitSourceRecipe(storePath);
+                } catch (Error & e) {
+                    logWarning(e.info());
+                    continue;
+                }
+                if (!recipe)
+                    continue;
+                Activity act(
+                    *logger,
+                    lvlInfo,
+                    actUnknown,
+                    fmt("reproducing '%s' from its recipe in '%s'",
+                        worker.store.printStorePath(storePath),
+                        sub->config.getHumanReadableURI()));
+                worker.store.addGitSourceCopy(storePath, recipe, repair);
+                co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
+            }
         co_return doneFailure(
             ecFailed,
             BuildResult::Failure{{

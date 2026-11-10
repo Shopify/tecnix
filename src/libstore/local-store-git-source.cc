@@ -2,6 +2,15 @@
 #include "nix/util/file-system.hh"
 #include "nix/util/signals.hh"
 #include "nix/store/git-source-recipe.hh"
+#include "nix/store/git-source-filter.hh"
+#include "nix/util/posix-source-accessor.hh"
+#include "nix/util/strings.hh"
+#include "nix/util/worldtree-client.hh"
+
+#include <cstring>
+#ifndef _WIN32
+#  include <sys/xattr.h>
+#endif
 
 namespace nix {
 
@@ -60,6 +69,133 @@ void LocalStore::linkGitSourceDirToWorldtree()
     std::filesystem::remove(tmp, ec);
     std::filesystem::create_directory_symlink(target, tmp);
     std::filesystem::rename(tmp, link);
+}
+
+#ifndef _WIN32
+namespace {
+
+/** A Git tree served by the Worldtree object index, with exact identities. */
+struct WorldtreeObjectTreeAccessor : PosixSourceAccessor
+{
+    std::filesystem::path base;
+    Hash rootOid;
+
+    WorldtreeObjectTreeAccessor(std::filesystem::path root, Hash rootOid)
+        : PosixSourceAccessor(std::filesystem::path(root))
+        , base(std::move(root))
+        , rootOid(rootOid)
+    {
+    }
+
+    std::optional<Hash> readOidXattr(const std::filesystem::path & path, const char * name)
+    {
+        std::array<char, 40> value{};
+#  ifdef __APPLE__
+        auto size = ::getxattr(path.c_str(), name, value.data(), value.size(), 0, XATTR_NOFOLLOW);
+#  else
+        auto size = ::lgetxattr(path.c_str(), name, value.data(), value.size());
+#  endif
+        if (size != static_cast<ssize_t>(value.size()))
+            return std::nullopt;
+        return Hash::parseNonSRIUnprefixed(std::string_view(value.data(), value.size()), rootOid.algo);
+    }
+
+    Hash blobId(std::string_view bytes)
+    {
+        return hashString(
+            rootOid.algo, "blob " + std::to_string(bytes.size()) + std::string(1, '\0') + std::string(bytes));
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        if (path.isRoot())
+            return GitObjectSource{.oid = rootOid};
+        auto real = base / std::string(path.rel());
+        auto st = lstat(path);
+        std::optional<Hash> oid;
+        switch (st.type) {
+        case tDirectory:
+            oid = readOidXattr(real, "user.worldtree.tree-oid");
+            break;
+        case tRegular:
+            oid = readOidXattr(real, "user.worldtree.blob-oid");
+            if (!oid)
+                oid = blobId(readFile(path)); // A blob ID is a function of the bytes.
+            break;
+        case tSymlink:
+            oid = blobId(readLink(path)); // Linux serves no xattrs on symlinks.
+            break;
+        case tChar:
+        case tBlock:
+        case tSocket:
+        case tFifo:
+        case tUnknown:
+            break; // Not representable in Git.
+        }
+        if (!oid)
+            return std::nullopt;
+        return GitObjectSource{.oid = *oid};
+    }
+};
+
+} // namespace
+#endif
+
+bool LocalStore::canReproduceGitSources() const
+{
+    return hasGitSourceProvider() && !gitSourceMaterializerSettings.worldtreeSocket.get().empty();
+}
+
+void LocalStore::reproduceGitSource(const GitObjectSource & source)
+{
+#ifndef _WIN32
+    assert(source.origin == GitObjectSource::Origin::Filtered && source.filterBase);
+    auto described = printStorePath(StorePath::fromGitObject(source.oid));
+    if (!canReproduceGitSources())
+        throw Error(
+            "cannot reproduce '%s' from its recipe: the daemon setting 'git-source-worldtree-socket' is not set",
+            described);
+    if (source.oid.algo != HashAlgorithm::SHA1)
+        throw Error("cannot reproduce '%s': Worldtree stores SHA-1 objects only", described);
+    auto basePath = toRealPath(StorePath::fromGitObject(*source.filterBase));
+    // The lookup fetches the base tree on demand, as for any Git source.
+    if (!GitSourceMaterializer::destinationExists(basePath) || !std::filesystem::is_directory(basePath))
+        throw Error(
+            "cannot reproduce '%s': its base tree '%s' is not available from Worldtree",
+            described,
+            source.filterBase->gitRev());
+
+    auto ignore = tecnix::GitIgnore::fromText(source.filterText);
+    if (ignore.text() != source.filterText)
+        throw Error("cannot reproduce '%s': its filter text is not normalized", described);
+
+    WorldtreeObjectTreeAccessor base(basePath, *source.filterBase);
+    auto filtered = tecnix::computeFilteredTree(base, CanonPath::root, ignore);
+    if (!filtered)
+        throw Error("cannot reproduce '%s': an object identity under its base tree is unavailable", described);
+    if (filtered->oid != source.oid)
+        throw Error(
+            "Git source recipe for '%s' is wrong: filtering '%s' gives '%s'",
+            described,
+            source.filterBase->gitRev(),
+            filtered->oid.gitRev());
+
+    try {
+        auto client = worldtree::Client::connect(gitSourceMaterializerSettings.worldtreeSocket.get());
+        auto ws = gitSourceMaterializerSettings.worldtreeWorkspace.get();
+        for (auto & [oid, body] : filtered->newTrees) {
+            auto stored = client.uploadTree(ws, body);
+            if (std::memcmp(stored.data(), oid.hash, stored.size()) != 0)
+                throw Error("Worldtree stored a tree for '%s' under a different object ID", described);
+        }
+    } catch (worldtree::ProtocolError & e) {
+        throw Error("cannot store the reproduced trees of '%s' in Worldtree: %s", described, e.what());
+    }
+    debug(
+        "reproduced '%s' from '%s' (%d new trees)", described, source.filterBase->gitRev(), filtered->newTrees.size());
+#else
+    throw Unsupported("Git source reproduction");
+#endif
 }
 
 std::filesystem::path LocalStore::gitSourceRecipeFile(const StorePath & path) const
@@ -183,8 +319,14 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
         // `/nix/git` is provided externally (e.g. a lazy Worldtree object mount).
         // Never materialize, delete or unmount: only record what it provides.
         // The lookup itself may fetch the object lazily.
-        if (!GitSourceMaterializer::destinationExists(realPath))
-            throw Error("the external Git source directory does not provide '%s'", realPath.string());
+        if (!GitSourceMaterializer::destinationExists(realPath)) {
+            // Not in Worldtree: a filtered tree is reproduced from its recipe.
+            if (source.origin != GitObjectSource::Origin::Filtered || !canReproduceGitSources())
+                throw Error("the external Git source directory does not provide '%s'", realPath.string());
+            reproduceGitSource(source);
+            if (!GitSourceMaterializer::destinationExists(realPath))
+                throw Error("Worldtree does not serve the reproduced Git source '%s'", realPath.string());
+        }
         GitSourceMaterializer::checkReady(realPath);
         if (!existing) {
             markGitSource(info.path); // Lets GC find and drop the record later.

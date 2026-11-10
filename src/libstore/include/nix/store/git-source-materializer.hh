@@ -79,6 +79,30 @@ struct GitSourceMaterializerSettings : Config
           including those of trusted clients, are ignored.
         )"};
 
+    Setting<std::string> worldtreeSocket{
+        this,
+        "",
+        "git-source-worldtree-socket",
+        R"(
+          Control socket of the Worldtree daemon serving `git-source-worldtree`.
+          With it, the store reproduces Git source paths that Worldtree does not
+          have from their recipes (a base tree and gitignore text, published by
+          binary caches): it computes the filtered tree from `/nix/git/<base>`,
+          stores the rewritten tree objects in Worldtree, and records the path
+          only if the result is exactly the requested object ID. Client
+          overrides, including those of trusted clients, are ignored.
+        )"};
+
+    Setting<uint64_t> worldtreeWorkspace{
+        this,
+        0,
+        "git-source-worldtree-workspace",
+        R"(
+          The Worldtree workspace whose object store receives reproduced tree
+          objects: the one mounted at `git-source-worldtree`. Client overrides,
+          including those of trusted clients, are ignored.
+        )"};
+
     Setting<std::string> gitDir{
         this,
         "",

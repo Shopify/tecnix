@@ -341,6 +341,7 @@ sources = files(
   'gc.cc',
   'globals.cc',
   'git-source-materializer.cc',
+  'git-source-filter.cc',
   'git-source-recipe.cc',
   'http-binary-cache-store.cc',
   'indirect-root-store.cc',

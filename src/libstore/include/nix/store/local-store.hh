@@ -253,6 +253,8 @@ public:
 
     /** How a Git source path was made (`GitSourceRecipe`), beside its lifecycle marker. */
     std::filesystem::path gitSourceRecipeFile(const StorePath & path) const;
+    /** Worldtree provider mode with a control socket for storing reproduced trees. */
+    bool canReproduceGitSources() const;
 
     /** Lock files for Git source paths; the Git source directory may be read-only. */
     std::filesystem::path gitSourceLock(const StorePath & path) const;
@@ -350,6 +352,8 @@ private:
     void markGitSource(const StorePath & path);
     void prepareGitSourceDeletion(const StorePath & path);
     void cleanupGitSource(const StorePath & path); // Caller holds the output lock.
+    /** Compute a filtered tree from its recipe, verify it, store it in Worldtree. Caller holds the lock. */
+    void reproduceGitSource(const GitObjectSource & source);
     /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
     void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 

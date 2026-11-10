@@ -98,4 +98,28 @@ TEST(TecnixSourceFilter, filter_identity_is_the_git_blob_of_the_normalized_text)
     EXPECT_EQ(GitIgnore({}).id(HashAlgorithm::SHA1).gitRev(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
 }
 
+// A recipe stores the normalized text; rebuilding or reproducing a filtered
+// tree reads the rules back from it, blank lines included.
+TEST(TecnixSourceFilter, rules_read_back_from_their_text_keep_blank_lines)
+{
+    for (auto & lines : std::vector<std::vector<std::string>>{
+             {"", "*.log"},
+             {"*.log", "", "/docs/"},
+             {"*.log", ""},
+             {"", "", ""},
+             {""},
+             {},
+         }) {
+        GitIgnore ignore(lines);
+        auto read = GitIgnore::fromText(ignore.text());
+        EXPECT_EQ(read.text(), ignore.text());
+        EXPECT_EQ(read.id(HashAlgorithm::SHA1), ignore.id(HashAlgorithm::SHA1));
+    }
+    EXPECT_EQ(GitIgnore::fromText("\n*.log\n").text(), "\n*.log\n");
+    EXPECT_TRUE(GitIgnore::fromText("\n*.log\n").isIgnored("a.log", false));
+    // A last line with no terminator is no normalized text: callers refuse it.
+    EXPECT_EQ(GitIgnore::fromText("*.log").text(), "*.log\n");
+    EXPECT_THROW(GitIgnore::fromText("a\r\n"), Error);
+}
+
 } // namespace nix::tecnix

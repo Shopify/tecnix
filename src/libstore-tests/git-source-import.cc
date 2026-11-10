@@ -412,6 +412,78 @@ TEST_F(GitSourceImportTest, binaryCachesGetRecipesNeverBytes)
     EXPECT_FALSE(cache->queryGitSourceRecipe(committed));
 }
 
+TEST_F(GitSourceImportTest, filteredTreesAreReproducedFromRecipesAndVerified)
+{
+    auto oldWorldtree = gitSourceMaterializerSettings.worldtree.get();
+    auto oldSocket = gitSourceMaterializerSettings.worldtreeSocket.get();
+    Finally restore([&]() {
+        gitSourceMaterializerSettings.worldtree = oldWorldtree;
+        gitSourceMaterializerSettings.worldtreeSocket = oldSocket;
+    });
+    gitSourceMaterializerSettings.program = "";
+    gitSourceMaterializerSettings.cleanupProgram = "";
+    auto objects = root / "wt" / "tecnix" / "objects";
+    createDirs(objects);
+    gitSourceMaterializerSettings.worldtree = (root / "wt").string();
+
+    // The base tree B as the object index serves it: {a.txt, b.log, build/x}.
+    auto baseOid = hashString(HashAlgorithm::SHA1, "base tree");
+    auto baseDir = objects / baseOid.gitRev();
+    createDirs(baseDir / "build");
+    writeFile(baseDir / "a.txt", "hello");
+    writeFile(baseDir / "b.log", "noise");
+    writeFile(baseDir / "build" / "x", "artifact");
+
+    // T = tree {100644 a.txt}, computed from raw Git object bytes.
+    auto blob = hashString(HashAlgorithm::SHA1, std::string("blob 5\0hello", 12));
+    auto entry = std::string("100644 a.txt\0", 13) + std::string((const char *) blob.hash, blob.hashSize);
+    auto tree = hashString(HashAlgorithm::SHA1, "tree " + std::to_string(entry.size()) + std::string(1, '\0') + entry);
+    GitObjectSource filtered{
+        .oid = tree,
+        .origin = GitObjectSource::Origin::Filtered,
+        .filterBase = baseOid,
+        .filterText = "*.log\nbuild/\n"};
+
+    {
+        auto store = open();
+        // Without a control socket there is nowhere to store the trees.
+        EXPECT_FALSE(store->canReproduceGitSources());
+        EXPECT_THROW(store->addGitSource("source", filtered), Error);
+    }
+    gitSourceMaterializerSettings.worldtreeSocket = (root / "no-such.sock").string();
+    auto store = open();
+    ASSERT_TRUE(store->canReproduceGitSources());
+    auto message = [&](const GitObjectSource & s) -> std::string {
+        try {
+            store->addGitSource("source", s);
+        } catch (Error & e) {
+            return e.msg();
+        }
+        return "";
+    };
+    // A correct recipe passes verification and fails only at the upload.
+    EXPECT_NE(message(filtered).find("worldtree"), std::string::npos) << message(filtered);
+    EXPECT_EQ(message(filtered).find("recipe"), std::string::npos) << message(filtered);
+    // A wrong recipe is an error, never a fallback.
+    auto wrong = filtered;
+    wrong.filterText = "build/\n"; // Keeps b.log: a different tree.
+    EXPECT_NE(message(wrong).find("is wrong"), std::string::npos) << message(wrong);
+    // A kept directory needs its identity (the index's xattr; none here).
+    auto unknown = filtered;
+    unknown.filterText = "*.log\n";
+    EXPECT_NE(message(unknown).find("unavailable"), std::string::npos) << message(unknown);
+    // Non-normalized filter text, or an unavailable base.
+    auto unnormalized = filtered;
+    unnormalized.filterText = "*.log\nbuild/";
+    EXPECT_NE(message(unnormalized).find("normalized"), std::string::npos) << message(unnormalized);
+    auto noBase = filtered;
+    noBase.filterBase = hashString(HashAlgorithm::SHA1, "not in worldtree");
+    EXPECT_NE(message(noBase).find("base tree"), std::string::npos) << message(noBase);
+    EXPECT_FALSE(store->isValidPathUncached(StorePath::fromGitObject(tree)));
+    // A committed object Worldtree lacks is never "reproduced".
+    EXPECT_THROW(store->addGitSource("source", GitObjectSource{.oid = tree}), Error);
+}
+
 TEST_F(GitSourceImportTest, worldtreeSettingLinksTheGitSourceDirectory)
 {
     auto oldWorldtree = gitSourceMaterializerSettings.worldtree.get();
