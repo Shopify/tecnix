@@ -1168,6 +1168,25 @@ std::string resolveCheckoutHeadRev(const std::string & checkoutPath)
     return GitRepo::openRepo(checkoutPath, {})->resolveRef("HEAD").gitRev();
 }
 
+std::optional<CanonPath> getTecnixRepoRelPath(EvalState & state, const SourcePath & path)
+{
+    auto repo = getTecnixRepoAccessor(state);
+    if (&*path.accessor == &*repo)
+        return path.path;
+    if (auto mount = tecnixData(state)->tecnixRepoMountStorePath) {
+        auto root = CanonPath(state.store->printStorePath(*mount));
+        if (path.path.isWithin(root))
+            return path.path.removePrefix(root);
+    }
+    auto & checkout = state.settings.tectonixCheckoutPath.get();
+    if (!checkout.empty() && path.accessor == state.rootFS) {
+        auto root = CanonPath(absPath(std::filesystem::path(checkout)).string());
+        if (path.path.isWithin(root))
+            return path.path.removePrefix(root);
+    }
+    return std::nullopt;
+}
+
 std::string getTecnixRepoPath(EvalState & state, std::string_view repoRelPath)
 {
     auto rootStorePath = mountTecnixRepoAccessor(state);

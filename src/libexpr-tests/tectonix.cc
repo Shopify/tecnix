@@ -7,6 +7,7 @@
 #include "nix/expr/eval-settings.hh"
 #include "nix/expr/eval-cache.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
+#include "nix/expr/tecnix/source-filter.hh"
 #include "nix/fetchers/git-utils.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/file-system.hh"
@@ -486,6 +487,113 @@ TEST_F(TectonixGitSourceTest, filters_hashes_and_flat_imports_are_ordinary_store
             "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }", base),
         Error);
     EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), plain); // Plain imports stay Git objects.
+}
+
+/* The expected filtered tree, built independently with libgit2's tree builder:
+   kept entries copied from the base tree, excluded directories not entered,
+   directories left empty dropped. */
+static git_oid libgit2FilteredTree(
+    git_repository * repo,
+    const git_oid & treeOid,
+    const std::string & prefix,
+    const tecnix::GitIgnore & ignore,
+    bool & empty)
+{
+    git_tree * tree = nullptr;
+    EXPECT_EQ(git_tree_lookup(&tree, repo, &treeOid), 0);
+    git_treebuilder * builder = nullptr;
+    EXPECT_EQ(git_treebuilder_new(&builder, repo, nullptr), 0);
+    for (size_t i = 0; i < git_tree_entrycount(tree); ++i) {
+        auto entry = git_tree_entry_byindex(tree, i);
+        std::string name = git_tree_entry_name(entry);
+        auto rel = prefix.empty() ? name : prefix + "/" + name;
+        bool isDir = git_tree_entry_type(entry) == GIT_OBJECT_TREE;
+        if (ignore.isIgnored(rel, isDir))
+            continue;
+        git_oid oid = *git_tree_entry_id(entry);
+        if (isDir) {
+            bool subEmpty = false;
+            oid = libgit2FilteredTree(repo, oid, rel, ignore, subEmpty);
+            if (subEmpty)
+                continue;
+        }
+        EXPECT_EQ(git_treebuilder_insert(nullptr, builder, name.c_str(), &oid, git_tree_entry_filemode(entry)), 0);
+    }
+    empty = git_treebuilder_entrycount(builder) == 0;
+    git_oid out;
+    EXPECT_EQ(git_treebuilder_write(&out, builder), 0);
+    git_treebuilder_free(builder);
+    git_tree_free(tree);
+    return out;
+}
+
+TEST_F(TectonixGitSourceTest, tecnixSource_filters_into_a_git_tree)
+{
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas").string());
+    auto plain = std::string(ctx->eval("\"${./.}\"", base).string_view());
+    // Without patterns, or when nothing is excluded, it is the plain path.
+    EXPECT_EQ(ctx->eval("builtins.tecnixSource { path = ./.; }", base).string_view(), plain);
+    EXPECT_EQ(
+        ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"no-such-file\" ]; }", base).string_view(), plain);
+
+    git_repository * repo = nullptr;
+    ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+    git_oid commitOid;
+    ASSERT_EQ(git_oid_fromstr(&commitOid, commitSha.c_str()), 0);
+    git_commit * commit = nullptr;
+    ASSERT_EQ(git_commit_lookup(&commit, repo, &commitOid), 0);
+    git_tree * root = nullptr;
+    ASSERT_EQ(git_commit_tree(&root, commit), 0);
+    git_oid areas = *git_tree_entry_id(git_tree_entry_byname(root, "areas"));
+
+    for (auto lines : std::vector<std::vector<std::string>>{
+             {"README.md"},                    // A file at one depth: only its ancestors are rewritten.
+             {"/platform/"},                   // A whole directory.
+             {"*.nix", "!tools/tec/zone.nix"}, // Negation; platform/core and platform become empty.
+         }) {
+        tecnix::GitIgnore ignore(lines);
+        std::string list;
+        for (auto & l : lines)
+            list += " \"" + l + "\"";
+        auto result = std::string(
+            ctx->eval("builtins.tecnixSource { path = ./.; ignore = [" + list + " ]; }", base).string_view());
+        bool empty = false;
+        auto expected = libgit2FilteredTree(repo, areas, "", ignore, empty);
+        char hex[41];
+        git_oid_tostr(hex, sizeof(hex), &expected);
+        auto expectedHash = Hash::parseNonSRIUnprefixed(hex, HashAlgorithm::SHA1);
+        EXPECT_EQ(result, ctx->store->printStorePath(StorePath::fromGitObject(expectedHash))) << list;
+        EXPECT_NE(result, plain) << list;
+        // Written into the repository (like `git add`) for the materializer.
+        EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(expectedHash)) << list;
+    }
+    git_tree_free(root);
+    git_commit_free(commit);
+    git_repository_free(repo);
+
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = /no-such-world-path; }", base), Error);
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"a\\nb\" ]; }", base), Error);
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = ./.; bogus = 1; }", base), Error);
+}
+
+TEST_F(TectonixTest, tecnixSource_without_git_sources_is_an_ordinary_filtered_import)
+{
+    auto ctx = createTectonixContext(true);
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto filtered =
+        std::string(ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", base).string_view());
+    // Same content and name as the equivalent filter function: an ordinary store path.
+    EXPECT_EQ(
+        filtered,
+        ctx->eval("builtins.path { path = ./.; name = \"dev\"; filter = p: t: baseNameOf p != \"README.md\"; }", base)
+            .string_view());
+    EXPECT_TRUE(filtered.starts_with(ctx->store->storeDir + "/"));
+    EXPECT_NE(filtered, ctx->eval("builtins.path { path = ./.; name = \"dev\"; }", base).string_view());
+    EXPECT_EQ(
+        ctx->eval("builtins.tecnixSource { path = ./.; }", base).string_view(),
+        ctx->eval("builtins.path { path = ./.; }", base).string_view());
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = /no-such-world-path; }", base), Error);
 }
 
 TEST_F(TectonixGitSourceTest, dirty_legacy_zone_and_manifest_cannot_bypass_guards)

@@ -44,6 +44,7 @@ headers = [ config_pub_h ] + files(
   'tecnix/force-value.hh',
   'tecnix/source-accessors.hh',
   'tecnix/source-deps.hh',
+  'tecnix/source-filter.hh',
   'tecnix/thread-state.hh',
   'tecnix/value-hooks.hh',
   'tecnix/value-layout-tripwire.hh',

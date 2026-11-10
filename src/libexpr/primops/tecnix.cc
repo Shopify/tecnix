@@ -17,6 +17,9 @@
 #include "nix/expr/tecnix/access-set-graph.hh"
 #include "nix/expr/tecnix/eval-cache.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
+#include "nix/expr/tecnix/source-filter.hh"
+#include "nix/fetchers/fetch-to-store.hh"
+#include "nix/fetchers/git-utils.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/store-api.hh"
 #include "nix/util/finally.hh"
@@ -35,6 +38,124 @@
 #include <vector>
 
 namespace nix {
+
+// ============================================================================
+// builtins.tecnixSource { path; ignore ? [ ]; name ? baseNameOf path; }
+// A World source, optionally filtered by gitignore lines. In Git-source mode
+// the result is the Git tree of the filtered view (`/nix/git/<T>`) when the
+// provider can serve it; otherwise an ordinary store path of the filtered
+// view, cached by the filter's identity. builtins.path is unchanged.
+// ============================================================================
+static void prim_tecnixSource(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+{
+    std::optional<SourcePath> path;
+    std::string name;
+    std::vector<std::string> lines;
+    NixStringContext context;
+
+    state.forceAttrs(*args[0], pos, "while evaluating the argument passed to 'builtins.tecnixSource'");
+    for (auto & attr : *args[0]->attrs()) {
+        auto n = state.symbols[attr.name];
+        if (n == "path")
+            path.emplace(state.coerceToPath(
+                attr.pos,
+                *attr.value,
+                context,
+                "while evaluating the 'path' attribute passed to 'builtins.tecnixSource'"));
+        else if (attr.name == state.s.name)
+            name = state.forceStringNoCtx(
+                *attr.value, attr.pos, "while evaluating the 'name' attribute passed to 'builtins.tecnixSource'");
+        else if (n == "ignore") {
+            state.forceList(
+                *attr.value, attr.pos, "while evaluating the 'ignore' attribute passed to 'builtins.tecnixSource'");
+            for (auto elem : attr.value->listView())
+                lines.emplace_back(state.forceStringNoCtx(
+                    *elem, attr.pos, "while evaluating an element of 'ignore' passed to 'builtins.tecnixSource'"));
+        } else
+            state.error<EvalError>("unsupported argument '%1%' to 'builtins.tecnixSource'", n)
+                .atPos(attr.pos)
+                .debugThrow();
+    }
+    if (!path)
+        state.error<EvalError>("missing required 'path' attribute in the first argument to 'builtins.tecnixSource'")
+            .atPos(pos)
+            .debugThrow();
+    if (!context.empty())
+        state.error<EvalError>("'builtins.tecnixSource' requires a World source path, not a store path")
+            .atPos(pos)
+            .debugThrow();
+
+    auto rel = getTecnixRepoRelPath(state, *path);
+    if (!rel)
+        state.error<EvalError>("'builtins.tecnixSource' requires a path inside World, got '%s'", *path)
+            .atPos(pos)
+            .debugThrow();
+    if (name.empty())
+        name = std::string(rel->baseName().value_or("source"));
+
+    auto repo = getTecnixRepoAccessor(state);
+    SourcePath base{repo, *rel};
+    auto mode = state.settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy;
+    tecnix::GitIgnore ignore(lines);
+    if (ignore.empty()) {
+        // Unfiltered: exactly a plain path.
+        state.allowAndSetStorePathString(fetchToStore(state.fetchSettings, *state.store, base, mode, name), v);
+        return;
+    }
+
+    std::optional<tecnix::FilteredTree> filtered;
+    try {
+        filtered = tecnix::computeFilteredTree(*repo, *rel, ignore);
+    } catch (Error & e) {
+        // E.g. a dirty path: no Git identity yet, so an ordinary import.
+        debug("builtins.tecnixSource: no filtered Git tree for '%s': %s", base, e.msg());
+    }
+
+    std::optional<std::filesystem::path> gitLocation;
+    if (filtered && isGitSourcePath(state.fetchSettings, base)) {
+        bool servable = !filtered->changed;
+        if (!servable && state.settings.tectonixWorldtreeSocket.get().empty()) {
+            // Plain checkout: write the rewritten trees into the repository
+            // (like `git add`: no ref or index change) for the materializer.
+            auto gitRepo = getWorldRepo(state);
+            for (auto & [oid, body] : filtered->newTrees)
+                if (gitRepo->writeTree(body) != oid)
+                    throw Error("filtered tree object for '%s' hashes differently in the repository", base);
+            gitRepo->flush();
+            servable = true;
+        }
+        // In a Worldtree workspace the provider computes filtered trees itself
+        // (filter_tree); until it does, the filtered view is imported ordinarily.
+        if (servable)
+            gitLocation = repo->getSourceLocation(*rel);
+    }
+
+    auto view = tecnix::makeGitIgnoreFilterAccessor(
+        base, std::move(ignore), filtered ? std::optional<Hash>(filtered->oid) : std::nullopt, gitLocation);
+    state.allowAndSetStorePathString(fetchToStore(state.fetchSettings, *state.store, SourcePath(view), mode, name), v);
+}
+
+static RegisterPrimOp primop_tecnixSource({
+    .name = "__tecnixSource",
+    .args = {"attrs"},
+    .doc = R"(
+      Import a World source, optionally filtered by gitignore patterns.
+
+      - `path`: a path inside World.
+      - `ignore` (default `[ ]`): gitignore lines, relative to `path`, applied as
+        if they were a `.gitignore` file at `path`. As in Git, the last
+        matching line decides, `!` re-includes, a trailing `/` matches only
+        directories, and nothing below an excluded directory is kept.
+        Directories left empty are dropped.
+      - `name` (default: the base name of `path`).
+
+      With `git-source-imports`, the result is the Git tree of the filtered
+      view (`/nix/git/<oid>`) when the Git source provider can serve it, and an
+      ordinary store path otherwise. Without patterns this is exactly the
+      plain path. `builtins.path` and `builtins.filterSource` are unchanged.
+    )",
+    .impl = prim_tecnixSource,
+});
 
 // ============================================================================
 // builtins.tecnixInternalSourceDepsScope value
