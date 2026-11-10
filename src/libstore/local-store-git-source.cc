@@ -15,6 +15,52 @@ bool LocalStore::supportsGitSourceImports() const
 #endif
 }
 
+bool LocalStore::hasGitSourceProvider() const
+{
+    return gitSourceExternal && supportsGitSourceImports();
+}
+
+bool LocalStore::provideGitSource(const StorePath & path)
+{
+    if (!path.isGit() || !hasGitSourceProvider())
+        return false;
+    // The lookup is the request: Worldtree fetches a cold object on demand
+    // and answers ENOENT only for an object it does not have.
+    if (!GitSourceMaterializer::destinationExists(toRealPath(path)))
+        return false;
+    auto hex = path.hashPart();
+    auto oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
+    addGitSource(StorePath::gitName, GitObjectSource{.oid = oid});
+    return true;
+}
+
+void LocalStore::linkGitSourceDirToWorldtree()
+{
+    auto target = std::filesystem::path(gitSourceWorldtree) / "tecnix" / "objects";
+    if (!target.is_absolute())
+        throw Error("git-source-worldtree must be an absolute path, got '%s'", gitSourceWorldtree);
+    auto link = getRealGitSourceDir();
+    createDirs(link.parent_path());
+    std::error_code ec;
+    auto st = std::filesystem::symlink_status(link, ec);
+    if (std::filesystem::is_symlink(st)) {
+        if (std::filesystem::read_symlink(link, ec) == target && !ec)
+            return;
+    } else if (std::filesystem::exists(st)) {
+        // An empty directory is what external or materializer mode left behind.
+        if (!std::filesystem::is_directory(st) || !std::filesystem::is_empty(link, ec) || ec)
+            throw Error(
+                "cannot point the Git source directory '%s' at Worldtree: it exists and is not a symlink",
+                link.string());
+        std::filesystem::remove(link);
+    }
+    // Create beside it and rename over: never a moment without a link.
+    auto tmp = link.parent_path() / (".git-source-link." + std::to_string(getpid()));
+    std::filesystem::remove(tmp, ec);
+    std::filesystem::create_directory_symlink(target, tmp);
+    std::filesystem::rename(tmp, link);
+}
+
 std::filesystem::path LocalStore::gitSourceLock(const StorePath & path) const
 {
     return config->stateDir.get() / "git-source-locks" / path.to_string();

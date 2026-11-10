@@ -195,6 +195,11 @@ private:
     const std::optional<GitSourceMaterializer> gitSourceMaterializer;
     /** `git-source-dir-external`, snapshotted when the store is opened. */
     const bool gitSourceExternal;
+    /** `git-source-worldtree`: the Worldtree mount `/nix/git` links into, if any. */
+    const std::string gitSourceWorldtree;
+
+    /** Point the real Git source directory at `<gitSourceWorldtree>/tecnix/objects`. */
+    void linkGitSourceDirToWorldtree();
 
     struct State
     {
@@ -294,6 +299,10 @@ public:
     bool realisationIsUntrusted(const Realisation &) override;
 
     bool supportsGitSourceImports() const override;
+
+    bool hasGitSourceProvider() const override;
+
+    bool provideGitSource(const StorePath & path) override;
     StorePath
     addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
 

@@ -129,7 +129,9 @@ LocalStore::LocalStore(ref<const Config> config)
         experimentalFeatureSettings.require(Xp::GitHashing);
         return GitSourceMaterializer(gitSourceMaterializerSettings);
     }())
-    , gitSourceExternal(gitSourceMaterializerSettings.external.get())
+    , gitSourceExternal(
+          gitSourceMaterializerSettings.external.get() || !gitSourceMaterializerSettings.worldtree.get().empty())
+    , gitSourceWorldtree(gitSourceMaterializerSettings.worldtree.get())
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -161,7 +163,10 @@ LocalStore::LocalStore(ref<const Config> config)
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
     if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly) {
-        createDirs(getRealGitSourceDir());
+        if (!gitSourceWorldtree.empty())
+            linkGitSourceDirToWorldtree();
+        else
+            createDirs(getRealGitSourceDir());
         createDirs(config->stateDir.get() / "git-source-locks");
     }
 

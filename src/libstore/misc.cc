@@ -131,9 +131,19 @@ const ContentAddress * getDerivationCA(const BasicDerivation & drv)
 static asio::awaitable<void> querySubstitutablePathInfosAsync(
     Store & store,
     const std::list<ref<Store>> & substituters,
-    const StorePathCAMap & paths,
+    const StorePathCAMap & allPaths,
     SubstitutablePathInfos & infos)
 {
+    // Git source paths are never asked of substituters. With a provider
+    // (Worldtree) they are obtainable without a download, independent of
+    // `substitute`: the provider is not a binary cache.
+    StorePathCAMap paths;
+    for (auto & [path, ca] : allPaths)
+        if (!path.isGit())
+            paths.emplace(path, ca);
+        else if (store.hasGitSourceProvider())
+            infos.insert_or_assign(path, SubstitutablePathInfo{.downloadSize = 0, .narSize = 0});
+
     if (!settings.getWorkerSettings().useSubstitutes)
         co_return;
 

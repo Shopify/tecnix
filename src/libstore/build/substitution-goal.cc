@@ -60,6 +60,28 @@ Goal::Co PathSubstitutionGoal::init()
         throw Error(
             "cannot substitute path '%s' - no write access to the Nix store", worker.store.printStorePath(storePath));
 
+    /* Git source paths (`/nix/git/<oid>`) are never fetched from
+       substituters: binary caches cannot serve them. A store with a Git
+       source provider (a Worldtree mount) records the object if the provider
+       has it; Worldtree fetches just that object on demand. */
+    if (storePath.isGit()) {
+        if (worker.store.provideGitSource(storePath))
+            co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
+        co_return doneFailure(
+            ecFailed,
+            BuildResult::Failure{{
+                .status = BuildResult::Failure::NoSubstituters,
+                .msg =
+                    worker.store.hasGitSourceProvider()
+                        ? HintFmt(
+                              "Git source '%s' is not available: the Git source provider (Worldtree) does not have that object",
+                              worker.store.printStorePath(storePath))
+                        : HintFmt(
+                              "Git source '%s' is not available: Git sources are never fetched from substituters, and this store has no Git source provider (daemon setting 'git-source-worldtree')",
+                              worker.store.printStorePath(storePath)),
+            }});
+    }
+
     auto subs = worker.getSubstituters();
 
     bool substituterFailed = false;

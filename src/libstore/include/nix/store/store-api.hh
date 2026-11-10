@@ -559,6 +559,25 @@ public:
     virtual StorePathSet querySubstitutablePaths(const StorePathSet & paths);
 
     /**
+     * Whether this store can record Git source paths (`/nix/git/<oid>`) on
+     * demand from a provider such as a Worldtree mount. Git source paths are
+     * never fetched from substituters.
+     */
+    virtual bool hasGitSourceProvider() const
+    {
+        return false;
+    }
+
+    /**
+     * Record the Git source path `path` if the provider has its object.
+     * @return false if there is no provider or it lacks the object.
+     */
+    virtual bool provideGitSource(const StorePath & path)
+    {
+        return false;
+    }
+
+    /**
      * Query substitute info (i.e. references, derivers and download
      * sizes) of a map of paths to their optional ca values. The info of
      * the first succeeding substituter for each path will be returned.

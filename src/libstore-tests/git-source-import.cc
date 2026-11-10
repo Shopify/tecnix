@@ -311,6 +311,88 @@ TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
     EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
 }
 
+TEST_F(GitSourceImportTest, worldtreeSettingLinksTheGitSourceDirectory)
+{
+    auto oldWorldtree = gitSourceMaterializerSettings.worldtree.get();
+    Finally restore([&]() { gitSourceMaterializerSettings.worldtree = oldWorldtree; });
+    gitSourceMaterializerSettings.program = "";
+    gitSourceMaterializerSettings.cleanupProgram = "";
+    createDirs(root / "wt" / "tecnix" / "objects");
+    createDirs(root / "wt2" / "tecnix" / "objects");
+
+    gitSourceMaterializerSettings.worldtree = (root / "wt").string();
+    std::filesystem::path link;
+    {
+        auto store = open();
+        link = store->getRealGitSourceDir();
+        EXPECT_TRUE(std::filesystem::is_symlink(link));
+        EXPECT_EQ(std::filesystem::read_symlink(link), root / "wt" / "tecnix" / "objects");
+        EXPECT_TRUE(store->hasGitSourceProvider());
+    }
+    gitSourceMaterializerSettings.worldtree = (root / "wt2").string(); // Retargeted at startup.
+    open();
+    EXPECT_EQ(std::filesystem::read_symlink(link), root / "wt2" / "tecnix" / "objects");
+
+    // An empty directory (left by external or materializer mode) is replaced;
+    // anything else is refused rather than hidden behind the link.
+    std::filesystem::remove(link);
+    createDirs(link);
+    open();
+    EXPECT_TRUE(std::filesystem::is_symlink(link));
+    std::filesystem::remove(link);
+    createDirs(link / "unmanaged");
+    EXPECT_THROW(open(), Error);
+    std::filesystem::remove_all(link);
+    gitSourceMaterializerSettings.worldtree = "relative/mount";
+    EXPECT_THROW(open(), Error);
+}
+
+TEST_F(GitSourceImportTest, worldtreeProvidesGitSourcesInsteadOfSubstituters)
+{
+    auto oldWorldtree = gitSourceMaterializerSettings.worldtree.get();
+    Finally restore([&]() { gitSourceMaterializerSettings.worldtree = oldWorldtree; });
+    gitSourceMaterializerSettings.program = "";
+    gitSourceMaterializerSettings.cleanupProgram = "";
+    auto objects = root / "wt" / "tecnix" / "objects";
+    createDirs(objects);
+    gitSourceMaterializerSettings.worldtree = (root / "wt").string();
+
+    auto store = open();
+    auto path = expected(*store);
+    auto missing = StorePath::fromGitObject(hashString(HashAlgorithm::SHA1, "not in worldtree"));
+    writeFile(objects / path.to_string(), "provided"); // What Worldtree serves for the object ID.
+
+    // Planning: obtainable without a download, never asked of substituters.
+    SubstitutablePathInfos infos;
+    store->querySubstitutablePathInfos({{path, std::nullopt}, {missing, std::nullopt}}, infos);
+    EXPECT_TRUE(infos.contains(path));
+    EXPECT_EQ(infos.at(path).downloadSize, 0u);
+    EXPECT_EQ(store->querySubstitutablePaths({path}), StorePathSet{path});
+
+    EXPECT_FALSE(store->isValidPathUncached(path));
+    EXPECT_TRUE(store->provideGitSource(path));
+    EXPECT_TRUE(store->isValidPathUncached(path));
+    EXPECT_EQ(store->queryPathInfo(path)->requireGitSourceHash(), source.oid);
+    EXPECT_FALSE(store->queryPathInfo(path)->narHash.has_value()); // Recorded, not copied.
+    EXPECT_TRUE(store->provideGitSource(path));                    // Idempotent.
+
+    EXPECT_FALSE(store->provideGitSource(missing)); // Worldtree answers ENOENT.
+    EXPECT_FALSE(store->isValidPathUncached(missing));
+    EXPECT_FALSE(store->provideGitSource(StorePath::dummy)); // Not a Git source path.
+}
+
+TEST_F(GitSourceImportTest, withoutAProviderGitSourcesAreNotSubstitutable)
+{
+    auto store = open(); // Materializer mode: imports work, but no on-demand provider.
+    auto path = expected(*store);
+    EXPECT_FALSE(store->hasGitSourceProvider());
+    SubstitutablePathInfos infos;
+    store->querySubstitutablePathInfos({{path, std::nullopt}}, infos);
+    EXPECT_TRUE(infos.empty());
+    EXPECT_TRUE(store->querySubstitutablePaths({path}).empty());
+    EXPECT_FALSE(store->provideGitSource(path));
+}
+
 TEST_F(GitSourceImportTest, gitSourcePathsCannotCarryNarMetadata)
 {
     auto store = open();

@@ -63,6 +63,22 @@ struct GitSourceMaterializerSettings : Config
           Client overrides, including those of trusted clients, are ignored.
         )"};
 
+    Setting<std::string> worldtree{
+        this,
+        "",
+        "git-source-worldtree",
+        R"(
+          Absolute path of a Worldtree mount (a workspace root). The Git source
+          directory (`/nix/git`, beside the store) is then a symlink to
+          `<path>/tecnix/objects`, which the store creates or retargets at
+          startup, and is treated as external (see `git-source-dir-external`).
+
+          Git source paths are never fetched from substituters. A missing
+          `/nix/git/<oid>` is looked up in Worldtree, which fetches that one
+          object on demand, and is recorded if it exists. Client overrides,
+          including those of trusted clients, are ignored.
+        )"};
+
     Setting<std::string> gitDir{
         this,
         "",

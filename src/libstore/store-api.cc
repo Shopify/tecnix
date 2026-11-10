@@ -433,14 +433,17 @@ StorePathSet Store::queryDerivationOutputs(const StorePath & path)
 
 StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
 {
-    if (!settings.getWorkerSettings().useSubstitutes)
-        return StorePathSet();
-
-    StorePathSet remaining;
+    // Git source paths are never asked of substituters; a provider
+    // (Worldtree) supplies them independent of `substitute`.
+    StorePathSet res, remaining;
     for (auto & i : paths)
-        remaining.insert(i);
+        if (!i.isGit())
+            remaining.insert(i);
+        else if (hasGitSourceProvider())
+            res.insert(i);
 
-    StorePathSet res;
+    if (remaining.empty() || !settings.getWorkerSettings().useSubstitutes)
+        return res;
 
     for (auto & sub : getDefaultSubstituters()) {
         if (remaining.empty())
