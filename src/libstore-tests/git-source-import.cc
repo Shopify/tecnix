@@ -2,6 +2,10 @@
 #include <future>
 
 #include "nix/store/local-store.hh"
+#include "nix/store/binary-cache-store.hh"
+#include "nix/store/store-open.hh"
+#include "nix/util/source-path.hh"
+#include "nix/util/posix-source-accessor.hh"
 #include "nix/store/gc-store.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/sqlite.hh"
@@ -309,6 +313,103 @@ TEST_F(GitSourceImportTest, externalGitSourceDirectoryIsRecordedNotMaterialized)
     EXPECT_EQ(readFile(store->toRealPath(path)), "provided");
     EXPECT_FALSE(pathExists(store->gitSourceStateDir / path.to_string()));
     EXPECT_FALSE(pathExists(source.gitDir / "cleanups"));
+}
+
+/* External mode, objects provided under `<real git dir>/<oid>`. */
+struct ExternalGitSources
+{
+    bool oldExternal = gitSourceMaterializerSettings.external.get();
+
+    ExternalGitSources()
+    {
+        gitSourceMaterializerSettings.program = "";
+        gitSourceMaterializerSettings.cleanupProgram = "";
+        gitSourceMaterializerSettings.external = true;
+    }
+
+    ~ExternalGitSources()
+    {
+        gitSourceMaterializerSettings.external = oldExternal;
+    }
+};
+
+TEST_F(GitSourceImportTest, recipesAreRecordedWithTheRecordAndDroppedByGc)
+{
+    ExternalGitSources external;
+    auto base = hashString(HashAlgorithm::SHA1, "base tree");
+    GitObjectSource filtered{
+        .oid = source.oid, .origin = GitObjectSource::Origin::Filtered, .filterBase = base, .filterText = "*.o\n"};
+    GitObjectSource snapshot{.oid = source.oid, .origin = GitObjectSource::Origin::Snapshot};
+    GitObjectSource committed{.oid = source.oid};
+    std::optional<StorePath> imported;
+    {
+        auto store = open();
+        auto path = expected(*store);
+        writeFile(store->toRealPath(path), "provided");
+
+        store->addGitSource("source", committed);
+        EXPECT_FALSE(store->queryGitSourceRecipe(path));
+        store->addGitSource("source", snapshot);
+        ASSERT_TRUE(store->queryGitSourceRecipe(path));
+        EXPECT_TRUE(store->queryGitSourceRecipe(path)->isSnapshot());
+        // A recipe supersedes "uncommitted bytes", never the reverse.
+        store->addGitSource("source", filtered);
+        EXPECT_EQ(store->queryGitSourceRecipe(path), (GitSourceRecipe{.base = base, .filter = "*.o\n"}));
+        store->addGitSource("source", snapshot);
+        store->addGitSource("source", committed);
+        EXPECT_EQ(store->queryGitSourceRecipe(path)->base, base);
+        imported = path;
+    }
+    auto store = open(); // Durable across restarts.
+    EXPECT_EQ(store->queryGitSourceRecipe(*imported)->base, base);
+    collect(*store, *imported);
+    EXPECT_FALSE(store->queryGitSourceRecipe(*imported));
+    EXPECT_FALSE(pathExists(store->gitSourceRecipeFile(*imported)));
+}
+
+TEST_F(GitSourceImportTest, binaryCachesGetRecipesNeverBytes)
+{
+    ExternalGitSources external;
+    auto store = open();
+    auto base = hashString(HashAlgorithm::SHA1, "base tree");
+    auto makeSource = [&](std::string_view seed, GitObjectSource::Origin origin, std::string filter = "") {
+        GitObjectSource s{.oid = hashString(HashAlgorithm::SHA1, seed), .origin = origin};
+        if (origin == GitObjectSource::Origin::Filtered) {
+            s.filterBase = base;
+            s.filterText = filter;
+        }
+        auto path = ValidPathInfo::makeGitSource(*store, "source", s.oid).path;
+        writeFile(store->toRealPath(path), "provided");
+        store->addGitSource("source", s);
+        return path;
+    };
+    auto committed = makeSource("committed", GitObjectSource::Origin::Committed);
+    auto filtered = makeSource("filtered", GitObjectSource::Origin::Filtered, "build/\n");
+    auto snapshot = makeSource("snapshot", GitObjectSource::Origin::Snapshot);
+
+    // An ordinary output referring to all three.
+    writeFile(root / "output", "uses sources");
+    auto output = static_cast<Store &>(*store).addToStore(
+        "output",
+        SourcePath(makeFSSourceAccessor(root / "output")),
+        ContentAddressMethod::Raw::NixArchive,
+        HashAlgorithm::SHA256,
+        {committed, filtered, snapshot});
+
+    auto cacheDir = root / "cache";
+    auto cache = openStore("file://" + cacheDir.string() + "?compression=none");
+    copyClosure(*store, *cache, RealisedPath::Set{RealisedPath(output)});
+
+    EXPECT_FALSE(pathExists(cacheDir / (std::string(committed.hashPart()) + ".gitsource")));
+    EXPECT_FALSE(pathExists(cacheDir / (std::string(snapshot.hashPart()) + ".gitsource")));
+    EXPECT_TRUE(pathExists(cacheDir / (std::string(filtered.hashPart()) + ".gitsource")));
+    for (auto & git : {committed, filtered, snapshot})
+        EXPECT_FALSE(pathExists(cacheDir / (std::string(git.hashPart()) + ".narinfo")));
+
+    auto published = cache->queryPathInfo(output);
+    EXPECT_EQ(published->references, (StorePathSet{committed, filtered, snapshot}));
+    EXPECT_EQ(cache->queryGitSourceRecipe(filtered), (GitSourceRecipe{.base = base, .filter = "build/\n"}));
+    EXPECT_FALSE(cache->queryGitSourceRecipe(committed));
 }
 
 TEST_F(GitSourceImportTest, worldtreeSettingLinksTheGitSourceDirectory)

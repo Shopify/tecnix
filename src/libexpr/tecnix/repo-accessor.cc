@@ -579,7 +579,7 @@ struct TecnixSourceAccessor : SourceAccessor
             flushGitObjects();
         if (!oid)
             return std::nullopt;
-        return GitObjectSource{.oid = *oid};
+        return GitObjectSource{.oid = *oid, .origin = GitObjectSource::Origin::Snapshot};
     }
 
     /** The fingerprint of `path` in the clean tree, before the dirty overlay. */

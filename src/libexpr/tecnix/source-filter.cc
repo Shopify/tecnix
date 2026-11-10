@@ -470,9 +470,21 @@ struct GitIgnoreFilterAccessor : FilteringSourceAccessor
 
     std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
     {
-        if (path.isRoot() && filteredOid && gitLocation)
-            return GitObjectSource{.oid = *filteredOid};
-        return std::nullopt;
+        if (!path.isRoot() || !filteredOid || !gitLocation)
+            return std::nullopt;
+        auto base = next->getGitObject(prefix);
+        if (!base)
+            return std::nullopt;
+        // Unchanged: the base's own identity and origin. Over a snapshot the
+        // result depends on uncommitted bytes too.
+        if (base->oid == *filteredOid || base->origin == GitObjectSource::Origin::Snapshot)
+            return GitObjectSource{.oid = *filteredOid, .origin = base->origin};
+        return GitObjectSource{
+            .oid = *filteredOid,
+            .origin = GitObjectSource::Origin::Filtered,
+            .filterBase = base->oid,
+            .filterText = ignore.text(),
+        };
     }
 
     std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override

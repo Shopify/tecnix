@@ -173,6 +173,9 @@ private:
 
     std::string narInfoFileFor(const StorePath & storePath);
 
+    /** `<oid>.gitsource`: the recipe of a Git source path. */
+    std::string gitSourceRecipeFileFor(const StorePath & path);
+
     void writeNarInfo(ref<NarInfo> narInfo);
 
     /**
@@ -203,6 +206,11 @@ private:
 public:
 
     bool isValidPathUncached(const StorePath & path) override;
+
+    void
+    addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair) override;
+
+    std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
 
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;

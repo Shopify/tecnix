@@ -90,6 +90,7 @@ void RemoteStore::initConnection(Connection & conn, const std::map<std::string, 
             if (!experimentalFeatureSettings.isEnabled(Xp::GitHashing)) {
                 version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
                 version.features.erase(std::string(WorkerProto::featureGitSourceImport));
+                version.features.erase(std::string(WorkerProto::featureGitSourceRecipe));
             }
             conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, version);
             if (conn.protoVersion.number < WorkerProto::minimum.number)
@@ -545,6 +546,25 @@ StorePath RemoteStore::addToStoreFromDump(
     auto storePath = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair, provenance)->path;
     invalidatePathInfoCacheFor(storePath);
     return storePath;
+}
+
+std::optional<GitSourceRecipe> RemoteStore::queryGitSourceRecipe(const StorePath & path)
+{
+    if (!path.isGit())
+        return std::nullopt;
+    auto conn(getConnection());
+    if (!WorkerProto::supportsGitSourceRecipes(conn->protoVersion))
+        return std::nullopt;
+    conn->to << WorkerProto::Op::QueryGitSourceRecipe;
+    WorkerProto::write(*this, *conn, path);
+    conn.processStderr();
+    auto text = readString(conn->from);
+    if (text.empty())
+        return std::nullopt;
+    auto [described, recipe] = GitSourceRecipe::parse(*this, text, printStorePath(path));
+    if (described != path)
+        throw Error("daemon returned the recipe of a different Git source path");
+    return recipe;
 }
 
 StorePath RemoteStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)

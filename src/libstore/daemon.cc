@@ -354,6 +354,17 @@ static void performOp(
         break;
     }
 
+    case WorkerProto::Op::QueryGitSourceRecipe: {
+        if (!WorkerProto::supportsGitSourceRecipes(conn.protoVersion))
+            throw Error("Git source recipes were not negotiated");
+        auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
+        logger->startWork();
+        auto recipe = path.isGit() ? store->queryGitSourceRecipe(path) : std::nullopt;
+        logger->stopWork();
+        wconn.to << (recipe ? recipe->to_string(*store, path) : "");
+        break;
+    }
+
     case WorkerProto::Op::QueryDeriver: {
         auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
         logger->startWork();
@@ -1070,6 +1081,10 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
         version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
     if (!trusted || recursive || !store->supportsGitSourceImports() || !WorkerProto::supportsGitSourceMetadata(version))
         version.features.erase(std::string(WorkerProto::featureGitSourceImport));
+    // Asking for a recipe reads only: a client that may not import may still
+    // copy a filtered tree, and its recipe with it.
+    if (recursive || !WorkerProto::supportsGitSourceMetadata(version))
+        version.features.erase(std::string(WorkerProto::featureGitSourceRecipe));
     conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, version);
 
     if (conn.protoVersion.number < WorkerProto::minimum.number)

@@ -51,6 +51,21 @@ struct GitObjectSource
     std::filesystem::path gitDir;
     Hash oid;
 
+    /**
+     * How `oid` came about, when it may be in no commit. Not part of identity;
+     * daemons record it so binary caches can describe how to reproduce it.
+     */
+    enum class Origin : uint8_t {
+        /** A committed tree or blob. */
+        Committed = 0,
+        /** `filterBase` filtered by the gitignore text `filterText`. */
+        Filtered = 1,
+        /** A snapshot of uncommitted files: reproducible from nothing in the trunk. */
+        Snapshot = 2,
+    } origin = Origin::Committed;
+    std::optional<Hash> filterBase;
+    std::string filterText;
+
     bool operator==(const GitObjectSource &) const = default;
 };
 

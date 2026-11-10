@@ -297,7 +297,9 @@ void BinaryCacheStore::uploadNarInfo(ref<NarInfo> narInfo)
        reads, but typically they'll already be cached. */
     for (auto & ref : narInfo->references)
         try {
-            if (ref != narInfo->path)
+            // Git source paths come from the Git source provider, or their
+            // recipe (written earlier in the copy), never from NARs here.
+            if (ref != narInfo->path && !ref.isGit())
                 queryPathInfo(ref);
         } catch (InvalidPath &) {
             throw Error(
@@ -546,6 +548,46 @@ StorePath BinaryCacheStore::addToStoreFromDump(
                    return info;
                })
         ->path;
+}
+
+std::string BinaryCacheStore::gitSourceRecipeFileFor(const StorePath & path)
+{
+    return std::string(path.hashPart()) + ".gitsource";
+}
+
+void BinaryCacheStore::addGitSourceCopy(
+    const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair)
+{
+    assert(path.isGit());
+    if (!recipe)
+        return; // Committed: every reader's provider has it.
+    if (recipe->isSnapshot()) {
+        warn(
+            "not publishing '%s' to '%s': it is a snapshot of uncommitted files, which no other machine can reproduce",
+            printStorePath(path),
+            config.getHumanReadableURI());
+        return;
+    }
+    auto file = gitSourceRecipeFileFor(path);
+    if (!repair && fileExists(file))
+        return;
+    upsertFile(file, recipe->to_string(*this, path), "text/x-nix-gitsource");
+}
+
+std::optional<GitSourceRecipe> BinaryCacheStore::queryGitSourceRecipe(const StorePath & path)
+{
+    if (!path.isGit())
+        return std::nullopt;
+    auto file = gitSourceRecipeFileFor(path);
+    auto text = getFile(file);
+    if (!text)
+        return std::nullopt;
+    auto [described, recipe] = GitSourceRecipe::parse(*this, *text, config.getHumanReadableURI() + "/" + file);
+    if (described != path)
+        throw Error("Git source recipe '%s' describes a different path", file);
+    if (recipe.isSnapshot())
+        throw Error("binary cache '%s' publishes a snapshot recipe for '%s'", config.getHumanReadableURI(), file);
+    return recipe;
 }
 
 bool BinaryCacheStore::isValidPathUncached(const StorePath & storePath)

@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 
 #include "nix/store/nar-info.hh"
+#include "nix/store/git-source-recipe.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/worker-protocol.hh"
 #include "nix/store/worker-protocol-impl.hh"
@@ -386,6 +387,94 @@ TEST_F(GitSourcePathInfoTest, importRequestRoundTripAndInvalidName)
         EXPECT_THROW(WorkerProto::write(store, {.to = invalid, .version = version}, request), Error);
         EXPECT_TRUE(invalid.s.empty());
     }
+}
+
+TEST_F(GitSourcePathInfoTest, importRequestCarriesTheOriginOnlyWhenNegotiated)
+{
+    auto base = hashString(HashAlgorithm::SHA1, "base tree");
+    WorkerProto::GitSourceRequest request{
+        .name = "source",
+        .source = {
+            .oid = gitInfo().ca->hash,
+            .origin = GitObjectSource::Origin::Filtered,
+            .filterBase = base,
+            .filterText = "*.log\n!keep.log\n"}};
+    auto roundTrip = [&](const WorkerProto::Version & version) {
+        StringSink sink;
+        WorkerProto::write(store, {.to = sink, .version = version}, request);
+        StringSource source(sink.s);
+        auto decoded =
+            WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(store, {.from = source, .version = version});
+        EXPECT_TRUE(source.drain().empty());
+        return decoded.source;
+    };
+    auto version = gitMetadataVersion();
+    version.features.insert(std::string(WorkerProto::featureGitSourceImport));
+    // An older daemon gets the identity alone.
+    auto old = roundTrip(version);
+    EXPECT_EQ(old.oid, request.source.oid);
+    EXPECT_EQ(old.origin, GitObjectSource::Origin::Committed);
+    EXPECT_FALSE(old.filterBase);
+
+    version.features.insert(std::string(WorkerProto::featureGitSourceRecipe));
+    EXPECT_EQ(roundTrip(version), request.source);
+    request.source = {.oid = gitInfo().ca->hash, .origin = GitObjectSource::Origin::Snapshot};
+    EXPECT_EQ(roundTrip(version), request.source);
+
+    // The base must use the object's algorithm.
+    request.source = {
+        .oid = gitInfo().ca->hash,
+        .origin = GitObjectSource::Origin::Filtered,
+        .filterBase = hashString(HashAlgorithm::SHA256, "base tree")};
+    StringSink sink;
+    WorkerProto::write(store, {.to = sink, .version = version}, request);
+    StringSource source(sink.s);
+    EXPECT_THROW(
+        WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(store, {.from = source, .version = version}),
+        Error);
+}
+
+TEST_F(GitSourcePathInfoTest, recipesRoundTripAndNameTheirPath)
+{
+    auto path = gitInfo().path;
+    GitSourceRecipe recipe{.base = hashString(HashAlgorithm::SHA1, "base tree"), .filter = "build/\n*.o\n"};
+    auto text = recipe.to_string(store, path);
+    EXPECT_NE(text.find("StorePath: /nix/git/" + std::string(path.hashPart()) + "\n"), std::string::npos);
+    EXPECT_NE(text.find("GitObject: " + std::string(path.hashPart()) + "\n"), std::string::npos);
+    EXPECT_NE(text.find("GitBase: " + recipe.base->gitRev() + "\n"), std::string::npos);
+    EXPECT_EQ(text.find("URL:"), std::string::npos); // Never a NAR.
+    auto [parsed, decoded] = GitSourceRecipe::parse(store, text, "test");
+    EXPECT_EQ(parsed, path);
+    EXPECT_EQ(decoded, recipe);
+
+    auto snapshot = GitSourceRecipe{}.to_string(store, path);
+    EXPECT_TRUE(GitSourceRecipe::parse(store, snapshot, "test").second.isSnapshot());
+
+    // Unknown fields are ignored; inconsistent ones are not.
+    EXPECT_EQ(GitSourceRecipe::parse(store, text + "Future: 1\n", "test").second, recipe);
+    auto other = gitInfo(HashAlgorithm::SHA256).path;
+    auto wrongObject = text;
+    wrongObject.replace(wrongObject.find("GitObject: ") + 11, 40, std::string(40, 'a'));
+    EXPECT_THROW(GitSourceRecipe::parse(store, wrongObject, "test"), Error);
+    GitSourceRecipe mixed{.base = hashString(HashAlgorithm::SHA1, "base tree")};
+    EXPECT_THROW(GitSourceRecipe::parse(store, mixed.to_string(store, other), "test"), Error);
+    EXPECT_THROW(GitSourceRecipe::parse(store, "StorePath: " + store.printStorePath(path) + "\n", "test"), Error);
+    EXPECT_THROW(GitSourceRecipe::parse(store, snapshot + "GitBase: " + recipe.base->gitRev() + "\n", "test"), Error);
+}
+
+TEST_F(GitSourcePathInfoTest, narInfoReferencesMayNameGitSources)
+{
+    auto git = gitInfo().path;
+    NarInfo info{store, StorePath::random("referrer"), hashString(HashAlgorithm::SHA256, "NAR")};
+    info.url = "nar/x.nar";
+    info.compression = "none";
+    info.narSize = 1;
+    info.references = {git, info.path};
+    auto text = info.to_string(store);
+    EXPECT_NE(text.find(std::string(git.hashPart())), std::string::npos);
+    NarInfo decoded{store, text, "test"};
+    EXPECT_EQ(decoded.references, info.references);
+    EXPECT_TRUE(decoded.references.begin()->isGit() || std::next(decoded.references.begin())->isGit());
 }
 
 } // namespace nix

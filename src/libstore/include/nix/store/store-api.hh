@@ -10,6 +10,7 @@
 #include "nix/util/sync.hh"
 #include "nix/util/configuration.hh"
 #include "nix/store/path-info.hh"
+#include "nix/store/git-source-recipe.hh"
 #include "nix/util/repair-flag.hh"
 #include "nix/store/store-dir-config.hh"
 #include "nix/store/store-reference.hh"
@@ -644,6 +645,24 @@ public:
     {
         return false;
     }
+
+    /**
+     * How the valid Git source path `path` was made, if it is not (known to
+     * be) a committed object: a filtered tree's recipe, or a snapshot.
+     */
+    virtual std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path)
+    {
+        return std::nullopt;
+    }
+
+    /**
+     * Copy target for the Git source path `path`: make it valid here, or
+     * describe it. `recipe` is how the source store made it (absent for a
+     * committed object). Stores import it through their Git source provider;
+     * binary caches publish the recipe instead of bytes.
+     */
+    virtual void
+    addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair);
 
     virtual StorePath addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair)
     {

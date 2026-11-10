@@ -251,6 +251,9 @@ public:
     const std::filesystem::path fnTempRoots;
     const std::filesystem::path gitSourceStateDir;
 
+    /** How a Git source path was made (`GitSourceRecipe`), beside its lifecycle marker. */
+    std::filesystem::path gitSourceRecipeFile(const StorePath & path) const;
+
     /** Lock files for Git source paths; the Git source directory may be read-only. */
     std::filesystem::path gitSourceLock(const StorePath & path) const;
 
@@ -303,6 +306,8 @@ public:
     bool hasGitSourceProvider() const override;
 
     bool provideGitSource(const StorePath & path) override;
+
+    std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
     StorePath
     addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
 
@@ -345,6 +350,8 @@ private:
     void markGitSource(const StorePath & path);
     void prepareGitSourceDeletion(const StorePath & path);
     void cleanupGitSource(const StorePath & path); // Caller holds the output lock.
+    /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
+    void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 
     /**
      * The path of the marker file (`<realPath>.unpacked`) used to record

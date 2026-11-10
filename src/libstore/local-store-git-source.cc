@@ -1,6 +1,7 @@
 #include "nix/store/local-store.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/signals.hh"
+#include "nix/store/git-source-recipe.hh"
 
 namespace nix {
 
@@ -61,6 +62,38 @@ void LocalStore::linkGitSourceDirToWorldtree()
     std::filesystem::rename(tmp, link);
 }
 
+std::filesystem::path LocalStore::gitSourceRecipeFile(const StorePath & path) const
+{
+    return config->stateDir.get() / "git-source-recipes" / path.to_string();
+}
+
+std::optional<GitSourceRecipe> LocalStore::queryGitSourceRecipe(const StorePath & path)
+{
+    if (!path.isGit())
+        return std::nullopt;
+    auto file = gitSourceRecipeFile(path);
+    if (!pathExists(file) || !isValidPath(path))
+        return std::nullopt;
+    return GitSourceRecipe::parse(*this, readFile(file), file.string()).second;
+}
+
+void LocalStore::recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe)
+{
+    auto file = gitSourceRecipeFile(path);
+    if (pathExists(file)) {
+        // A committed or filtered description beats "uncommitted bytes": the
+        // same object is then reproducible. Never replace one recipe by another.
+        auto existing = GitSourceRecipe::parse(*this, readFile(file), file.string()).second;
+        if (!existing.isSnapshot() || recipe.isSnapshot())
+            return;
+    }
+    createDirs(file.parent_path());
+    auto tmp = file.parent_path() / ("." + path.to_string() + ".tmp");
+    writeFile(tmp, recipe.to_string(*this, path), 0644, FsSync::Yes);
+    std::filesystem::rename(tmp, file);
+    openDirectory(file.parent_path()).fsync();
+}
+
 std::filesystem::path LocalStore::gitSourceLock(const StorePath & path) const
 {
     return config->stateDir.get() / "git-source-locks" / path.to_string();
@@ -112,6 +145,10 @@ void LocalStore::cleanupGitSource(const StorePath & path)
     else
         gitSourceMaterializer->cleanup(toRealPath(path));
     std::error_code ec;
+    // The recipe first: a marker without a record is retried, a recipe is not.
+    std::filesystem::remove(gitSourceRecipeFile(path), ec);
+    if (ec)
+        throw SystemError(ec, "removing Git source recipe");
     std::filesystem::remove(gitSourceMarker(path), ec);
     if (ec)
         throw SystemError(ec, "removing Git source lifecycle marker");
@@ -129,6 +166,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     else if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)
         throw Error("Git source imports require a SHA-1 or SHA-256 object ID");
     auto info = ValidPathInfo::makeGitSource(*this, name, source.oid);
+    auto recipe = GitSourceRecipe::fromSource(source);
     auto realPath = toRealPath(info.path);
     if (!gitSourceExternal)
         createDirs(realPath.parent_path());
@@ -152,6 +190,8 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
             markGitSource(info.path); // Lets GC find and drop the record later.
             registerValidPath(info);
         }
+        if (recipe)
+            recordGitSourceRecipe(info.path, *recipe);
         return info.path;
     }
     if (existing) {
@@ -174,6 +214,8 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
                 }
             }
             GitSourceMaterializer::checkReady(realPath);
+            if (recipe)
+                recordGitSourceRecipe(info.path, *recipe);
             return info.path;
         }
         // PoC repair deliberately refuses a referenced source. Do not drop
@@ -194,6 +236,8 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
         gitSourceMaterializer->materialize(source, realPath);
         checkInterrupt();
         registerValidPath(info);
+        if (recipe)
+            recordGitSourceRecipe(info.path, *recipe);
     } catch (...) {
         auto failure = std::current_exception();
         // Cancellation may also interrupt cleanup. In that case the durable

@@ -30,6 +30,7 @@ const WorkerProto::Version WorkerProto::latest = {
             std::string{WorkerProto::featureQueryPathInfos},
             std::string{WorkerProto::featureGitSourceMetadata},
             std::string{WorkerProto::featureGitSourceImport},
+            std::string{WorkerProto::featureGitSourceRecipe},
         },
 };
 
@@ -67,6 +68,11 @@ void WorkerProto::requireGitSourceImport(const Version & version)
         throw Unsupported("peer does not support Git source imports; refusing NAR/copy fallback");
 }
 
+bool WorkerProto::supportsGitSourceRecipes(const Version & version)
+{
+    return supportsGitSourceMetadata(version) && version.features.contains(featureGitSourceRecipe);
+}
+
 void WorkerProto::checkPathInfo(const Version & version, const UnkeyedValidPathInfo & info)
 {
     if (info.narHash)
@@ -90,7 +96,21 @@ WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig
     if (repair > 1)
         throw Error("invalid Git source repair flag");
     ValidPathInfo::makeGitSource(store, name, oid);
-    return {.name = name, .source = {.oid = oid}, .repair = bool(repair)};
+    GitObjectSource source{.oid = oid};
+    if (supportsGitSourceRecipes(conn.version)) {
+        auto origin = readInt(conn.from);
+        if (origin > uint64_t(GitObjectSource::Origin::Snapshot))
+            throw Error("invalid Git source origin %d", origin);
+        source.origin = GitObjectSource::Origin(origin);
+        if (source.origin == GitObjectSource::Origin::Filtered) {
+            auto base = readString(conn.from, 80);
+            source.filterBase = Hash::parseAnyPrefixed(base);
+            if (base != source.filterBase->to_string(HashFormat::Base16, true) || source.filterBase->algo != oid.algo)
+                throw Error("invalid filtered Git source base");
+            source.filterText = readString(conn.from, 1 << 20);
+        }
+    }
+    return {.name = name, .source = std::move(source), .repair = bool(repair)};
 }
 
 void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
@@ -101,6 +121,16 @@ void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
     ValidPathInfo::makeGitSource(store, request.name, request.source.oid);
     // Identity is the object ID alone; the daemon's helpers own object access.
     conn.to << request.name << request.source.oid.to_string(HashFormat::Base16, true) << request.repair;
+    // Older daemons get the identity only: the path still works locally, but
+    // they cannot describe it to binary caches.
+    if (supportsGitSourceRecipes(conn.version)) {
+        conn.to << uint64_t(request.source.origin);
+        if (request.source.origin == GitObjectSource::Origin::Filtered) {
+            if (!request.source.filterBase)
+                throw Error("filtered Git source has no base tree");
+            conn.to << request.source.filterBase->to_string(HashFormat::Base16, true) << request.source.filterText;
+        }
+    }
 }
 
 /* protocol-specific definitions */

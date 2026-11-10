@@ -896,6 +896,36 @@ addCopiedProvenance(std::shared_ptr<const Provenance> provenance, Store & srcSto
     return std::make_shared<const CopiedProvenance>(srcStore.config.getReference().render(false), provenance);
 }
 
+void Store::addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair)
+{
+    assert(path.isGit());
+    auto hex = path.hashPart();
+    GitObjectSource source{
+        .oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256)};
+    if (recipe && recipe->isSnapshot())
+        source.origin = GitObjectSource::Origin::Snapshot;
+    else if (recipe) {
+        source.origin = GitObjectSource::Origin::Filtered;
+        source.filterBase = recipe->base;
+        source.filterText = recipe->filter;
+    }
+    // The destination's provider must have (or reproduce) the object.
+    addGitSource(StorePath::gitName, source, repair);
+}
+
+/** Git source paths are never copied as NARs. */
+static void copyGitSource(Store & srcStore, Store & dstStore, const StorePath & path, RepairFlag repair)
+{
+    auto recipe = srcStore.queryGitSourceRecipe(path);
+    debug(
+        "copying Git source '%s' (%s)",
+        srcStore.printStorePath(path),
+        !recipe                ? "committed object"
+        : recipe->isSnapshot() ? "snapshot of uncommitted files"
+                               : "filtered tree");
+    dstStore.addGitSourceCopy(path, recipe, repair);
+}
+
 std::shared_ptr<const ValidPathInfo> copyStorePath(
     Store & srcStore, Store & dstStore, const StorePath & storePath, RepairFlag repair, CheckSigsFlag checkSigs)
 {
@@ -903,6 +933,11 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
        dstStore already has this path. */
     if (!repair && dstStore.isValidPath(storePath))
         return nullptr;
+
+    if (storePath.isGit()) {
+        copyGitSource(srcStore, dstStore, storePath, repair);
+        return srcStore.queryPathInfo(storePath).get_ptr();
+    }
 
     const auto & srcCfg = srcStore.config;
     const auto & dstCfg = dstStore.config;
@@ -1046,7 +1081,13 @@ std::map<StorePath, StorePath> copyPaths(
         return storePathForDst;
     };
 
+    // References come first: recipes are published before any .narinfo
+    // that refers to their paths.
     for (auto & missingPath : sortedMissing) {
+        if (missingPath.isGit()) {
+            copyGitSource(srcStore, dstStore, missingPath, repair);
+            continue;
+        }
         auto info = srcStore.queryPathInfo(missingPath);
         info->requireNarHash();
 

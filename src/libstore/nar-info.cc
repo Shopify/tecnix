@@ -74,7 +74,7 @@ NarInfo::NarInfo(const StoreDirConfig & store, const std::string & s, const std:
             if (!references.empty())
                 throw corrupt("extra References");
             for (auto & r : refs)
-                references.insert(StorePath(r));
+                references.insert(StorePath::fromBaseName(r)); // Bare object IDs name Git sources.
         } else if (name == "Deriver") {
             if (value != "unknown-deriver")
                 deriver = StorePath(value);
