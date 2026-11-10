@@ -2931,15 +2931,11 @@ static void addPath(
     const NixStringContext & context)
 {
     try {
-        if (isGitSourcePath(state.fetchSettings, path.resolveSymlinks(SymlinkResolution::Ancestors))) {
-            // Before expected-hash cache hits, context realization, or even
-            // constructing a filter callback. Unsupported inputs never copy.
-            // git-source-ignore-filters (benchmarking only): the filtered
-            // source is the unfiltered one, same object ID.
-            if (filterFun && !state.fetchSettings.gitSourceIgnoreFilters)
-                throw Error("Git source imports do not support path filtering at '%s'", path);
-            if (expectedHash || method != ContentAddressMethod::Raw::NixArchive)
-                throw Error("Git source imports do not support 'sha256' or 'recursive = false' in builtins.path");
+        // Only a plain recursive import is a Git object. A filter, an expected
+        // hash or flat ingestion asks for Nix semantics: those are ordinary
+        // store paths, inside `git-source-roots` too.
+        bool plainImport = !filterFun && !expectedHash && method == ContentAddressMethod::Raw::NixArchive;
+        if (plainImport && isGitSourcePath(state.fetchSettings, path.resolveSymlinks(SymlinkResolution::Ancestors))) {
             auto dstPath = fetchToStore(
                 state.fetchSettings,
                 *state.store,
@@ -3000,7 +2996,8 @@ static void addPath(
                                               name,
                                               method,
                                               filter.get(),
-                                              state.repair)
+                                              state.repair,
+                                              /* allowGitSource = */ plainImport)
                                         : state.store->addToStore(
                                               name,
                                               path3,

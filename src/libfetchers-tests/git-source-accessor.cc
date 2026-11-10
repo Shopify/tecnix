@@ -218,7 +218,7 @@ TEST_F(GitSourceImportTest, copy_requires_the_dedicated_store_operation)
     }
 }
 
-TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_fail_before_lookup)
+TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_are_ordinary_imports)
 {
     auto source = make_ref<IdentityAccessor>();
     SourcePath path{source, CanonPath("dir")};
@@ -227,15 +227,19 @@ TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_fail_before
         filtered = true;
         return true;
     };
-    EXPECT_THROW(
-        fetchToStore(
-            settings, *store, path, FetchMode::DryRun, "source", ContentAddressMethod::Raw::NixArchive, &filter),
-        Error);
-    EXPECT_THROW(
-        fetchToStore(settings, *store, path, FetchMode::DryRun, "source", ContentAddressMethod::Raw::Flat), Error);
-    EXPECT_THROW(fetchToStore2(settings, *store, path, FetchMode::DryRun), Error);
-    EXPECT_EQ(source->lookups, 0);
-    EXPECT_FALSE(filtered);
+    auto withFilter = fetchToStore(
+        settings, *store, path, FetchMode::DryRun, "source", ContentAddressMethod::Raw::NixArchive, &filter);
+    EXPECT_FALSE(withFilter.isGit());
+    EXPECT_TRUE(filtered); // The filter ran.
+    SourcePath file{source, CanonPath("dir/file")};
+    EXPECT_FALSE(
+        fetchToStore(settings, *store, file, FetchMode::DryRun, "file", ContentAddressMethod::Raw::Flat).isGit());
+    auto [narPath, narHash] = fetchToStore2(settings, *store, path, FetchMode::DryRun);
+    EXPECT_FALSE(narPath.isGit());
+    EXPECT_EQ(narHash.algo, HashAlgorithm::SHA256); // A real NAR hash, never an object ID.
+    EXPECT_EQ(source->lookups, 0);                  // Git identity was never consulted.
+    // A plain import is still the Git object.
+    EXPECT_TRUE(fetchToStore(settings, *store, path, FetchMode::DryRun).isGit());
 }
 
 TEST_F(GitSourceImportTest, paths_outside_roots_use_ordinary_imports)

@@ -296,18 +296,6 @@ bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & pat
     return location && isGitSourceLocation(settings, location->native());
 }
 
-static std::pair<StorePath, Hash> fetchToStore2Impl(
-    const fetchers::Settings & settings,
-    Store & store,
-    const SourcePath & path,
-    FetchMode mode,
-    std::string_view name,
-    ContentAddressMethod method,
-    PathFilter * filter,
-    RepairFlag repair,
-    bool allowGitSource,
-    bool checkGitSource);
-
 StorePath fetchToStore(
     const fetchers::Settings & settings,
     Store & store,
@@ -331,14 +319,15 @@ StorePath fetchToStore(
                 existing && existing->isGit() && store.isValidPath(*existing))
                 return *existing;
     }
-    if (location && isGitSourceLocation(settings, *location)) {
+    // A filter or flat ingestion asks for Nix semantics: an ordinary store
+    // path, inside `git-source-roots` too. Only plain recursive imports are
+    // Git objects.
+    bool plainImport =
+        !filter && (method == ContentAddressMethod::Raw::NixArchive || method == ContentAddressMethod::Raw::Git);
+    if (location && plainImport && isGitSourceLocation(settings, *location)) {
         // Check before fingerprinting or consulting either legacy cache:
         // fingerprints may hash dirty bytes, and cached NAR identities are
         // not Git identities. getGitObject records semantic source access.
-        if (filter && !settings.gitSourceIgnoreFilters)
-            throw Error("Git source imports do not support path filtering at '%s'", path);
-        if (method != ContentAddressMethod::Raw::NixArchive && method != ContentAddressMethod::Raw::Git)
-            throw Error("Git source imports do not support flat/text ingestion at '%s'", path);
         experimentalFeatureSettings.require(Xp::GitHashing);
         auto source = path.accessor->getGitObject(path.path);
         if (!source)
@@ -347,8 +336,7 @@ StorePath fetchToStore(
             return store.addGitSource(name, *source, repair);
         return StorePath::fromGitObject(source->oid);
     }
-    // Already known not to be a Git source path; do not resolve its location again.
-    return fetchToStore2Impl(settings, store, path, mode, name, method, filter, repair, allowGitSource, false).first;
+    return fetchToStore2(settings, store, path, mode, name, method, filter, repair, allowGitSource).first;
 }
 
 std::pair<StorePath, Hash> fetchToStore2(
@@ -362,26 +350,10 @@ std::pair<StorePath, Hash> fetchToStore2(
     RepairFlag repair,
     bool allowGitSource)
 {
-    return fetchToStore2Impl(settings, store, path, mode, name, method, filter, repair, allowGitSource, true);
-}
-
-static std::pair<StorePath, Hash> fetchToStore2Impl(
-    const fetchers::Settings & settings,
-    Store & store,
-    const SourcePath & path,
-    FetchMode mode,
-    std::string_view name,
-    ContentAddressMethod method,
-    PathFilter * filter,
-    RepairFlag repair,
-    bool allowGitSource,
-    bool checkGitSource)
-{
-    // This API's callers may interpret the returned hash as a NAR hash.
-    // Keep Git source import dispatch in the path-only API above; never
-    // return an object ID in place of a requested NAR hash, even on a hit.
-    if (allowGitSource && checkGitSource && isGitSourcePath(settings, path))
-        throw Error("NAR/content hash requests are unsupported with git-source-imports for '%s'", path);
+    // This API returns a NAR hash, so it is always an ordinary import, inside
+    // `git-source-roots` too: Git source dispatch lives in fetchToStore above,
+    // and an object ID is never returned in place of a NAR hash.
+    (void) allowGitSource;
 
     // Always call getFingerprint, even when a filter is present or the
     // in-memory srcToStore cache below may hit, so source accessors can

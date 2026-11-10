@@ -471,8 +471,8 @@ static TecnixArgs parseTecnixArgs(EvalState & state, const PosIdx pos, Value ** 
     if (state.fetchSettings.gitSourceImports)
         result.argsKey.insert(
             0,
-            "git-source-imports-v2:" + concatStringsSep("\x1f", state.fetchSettings.gitSourceRoots.get())
-                + (state.fetchSettings.gitSourceIgnoreFilters ? ":ignore-filters:" : ":"));
+            // v3: filtered, `sha256` and flat imports inside roots are ordinary store paths.
+            "git-source-imports-v3:" + concatStringsSep("\x1f", state.fetchSettings.gitSourceRoots.get()) + ":");
     if (withTargets)
         result.targets = parseTecnixTargets(state, pos, attrs);
     return result;

@@ -458,37 +458,34 @@ TEST_F(TectonixGitSourceTest, newly_added_directories_do_not_fall_back_to_the_di
     EXPECT_THROW(getTecnixRepoAccessor(*ctx->state)->maybeLstat(CanonPath("areas/tools/dev/new")), Error);
 }
 
-TEST_F(TectonixGitSourceTest, filters_and_expected_hashes_fail_even_after_a_warm_import)
+TEST_F(TectonixGitSourceTest, filters_hashes_and_flat_imports_are_ordinary_store_paths)
 {
     auto ctx = gitContext();
     auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
-    EXPECT_NO_THROW(ctx->eval("\"${./zone.nix}\"", base));
+    auto plain = std::string(ctx->eval("\"${./.}\"", base).string_view());
+    EXPECT_TRUE(plain.starts_with(ctx->store->printStorePath(
+        StorePath::fromGitObject(
+            getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"))->oid))));
+    // A filter, an expected hash or flat ingestion asks for Nix semantics:
+    // ordinary store paths, inside `git-source-roots` too. Nothing breaks.
     for (auto expr : {
              "builtins.filterSource (p: t: true) ./.",
-             "builtins.path { path = ./.; filter = p: t: true; }",
+             "builtins.path { path = ./.; filter = p: t: baseNameOf p != \"zone.nix\"; }",
              "builtins.path { path = ./zone.nix; recursive = false; }",
-             "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }",
-         })
-        EXPECT_THROW(ctx->eval(expr, base), Error);
-}
-
-TEST_F(TectonixGitSourceTest, ignore_filters_resolves_filtered_imports_to_the_unfiltered_source)
-{
-    auto ctx = gitContext();
-    ctx->fetchSettings.gitSourceIgnoreFilters = true; // Benchmarking only.
-    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
-    auto unfiltered = std::string(ctx->eval("\"${./.}\"", base).string_view());
-    // The filter is never called: the result is the unfiltered Git object.
-    EXPECT_EQ(
-        ctx->eval("builtins.path { path = ./.; filter = p: t: throw \"called\"; }", base).string_view(), unfiltered);
-    EXPECT_EQ(ctx->eval("builtins.filterSource (p: t: false) ./.", base).string_view(), unfiltered);
-    EXPECT_EQ(
-        ctx->eval("builtins.path { path = ./.; name = \"x\"; filter = p: t: false; }", base).string_view(), unfiltered);
-    // Only filters are ignored.
+         }) {
+        auto result = std::string(ctx->eval(expr, base).string_view());
+        EXPECT_TRUE(result.starts_with(ctx->store->storeDir + "/")) << expr << " gave " << result;
+    }
+    // The filter runs and changes the result.
+    EXPECT_NE(
+        ctx->eval("builtins.path { path = ./.; name = \"s\"; filter = p: t: true; }", base).string_view(),
+        ctx->eval("builtins.path { path = ./.; name = \"s\"; filter = p: t: false; }", base).string_view());
+    // sha256 is checked as for any ordinary import.
     EXPECT_THROW(
         ctx->eval(
             "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }", base),
         Error);
+    EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), plain); // Plain imports stay Git objects.
 }
 
 TEST_F(TectonixGitSourceTest, dirty_legacy_zone_and_manifest_cannot_bypass_guards)

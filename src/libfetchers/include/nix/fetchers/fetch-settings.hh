@@ -86,8 +86,10 @@ struct Settings : public Config
         "git-source-imports",
         R"(
           Address source paths by existing raw Git tree/blob IDs instead of NAR
-          hashes. Requires the `git-hashing` experimental feature. Dirty sources,
-          filtering and NAR-hash requests fail rather than falling back to copying.
+          hashes. Requires the `git-hashing` experimental feature. Dirty sources fail
+          rather than falling back to copying. Filtered imports (`builtins.path` with
+          `filter`, `builtins.filterSource`), `sha256`, `recursive = false` and
+          NAR-hash requests are ordinary store paths.
 
           Materialization requires a store with `addGitSource` support and a
           trusted daemon-configured materializer; clients cannot supply a helper.
@@ -104,22 +106,10 @@ struct Settings : public Config
           Git object ID (as `/nix/git/<oid>`). Required in that mode; there
           is no default. A path is inside a root if its location (after resolving
           symlinks) is within one: physical paths by path, Tecnix World paths by
-          their checkout or Worldtree view. Inside a root, imports are strict:
-          dirty, filtered or NAR-hash requests fail. Everything else, including
-          all fetcher results, uses ordinary Nix imports.
-        )"};
-
-    Setting<bool> gitSourceIgnoreFilters{
-        this,
-        false,
-        "git-source-ignore-filters",
-        R"(
-          **Unsound; for benchmarking only.** With `git-source-imports`, treat a
-          filtered import inside `git-source-roots` (`builtins.path { filter }`,
-          and so `lib.cleanSourceWith` and `lib.fileset.toSource`) as the
-          unfiltered source: it resolves to the same Git object ID and path,
-          ignoring the filter, instead of failing. Derivations then see files
-          the filter excluded, and their hashes do not reflect the filter.
+          their checkout or Worldtree view. Inside a root, plain imports are Git
+          objects and dirty sources fail; filtered, `sha256`, flat and NAR-hash
+          requests are ordinary store paths. Everything outside the roots,
+          including all fetcher results, uses ordinary Nix imports.
         )"};
 
     Setting<std::string> gitSourceObjectResolver{
