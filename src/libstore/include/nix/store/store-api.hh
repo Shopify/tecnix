@@ -869,6 +869,13 @@ public:
     }
 
     /**
+     * The Git object ID of what the Git source path `path` holds now, hashed
+     * from its bytes through `getGitSourceFSAccessor()`: a Git source path's
+     * content check, as a NAR hash is an ordinary path's.
+     */
+    Hash computeGitSourceHash(const StorePath & path);
+
+    /**
      * Get an accessor for the store object or throw an Error if it's invalid or
      * doesn't exist.
      *

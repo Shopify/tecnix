@@ -67,7 +67,9 @@ static nlohmann::json pathInfoToJSON(Store & store, const StorePathSet & storePa
 
         auto & jsonPath = jsonList.emplace_back(json::object());
 
-        jsonPath["narHash"] = info->requireNarHash().to_string(HashFormat::Nix32, true);
+        // A Git source path has no NAR: null, size 0, its ID in `ca`.
+        jsonPath["narHash"] =
+            info->narHash ? static_cast<json>(info->narHash->to_string(HashFormat::Nix32, true)) : json(nullptr);
         jsonPath["narSize"] = info->narSize;
 
         {
@@ -89,9 +91,7 @@ static nlohmann::json pathInfoToJSON(Store & store, const StorePathSet & storePa
             StorePathSet closure;
             store.computeFSClosure(info->path, closure, false, false);
             for (auto & p : closure) {
-                auto info = store.queryPathInfo(p);
-                info->requireNarHash();
-                totalNarSize += info->narSize;
+                totalNarSize += store.queryPathInfo(p)->narSize;
             }
             totalNarSize;
         });

@@ -237,9 +237,10 @@ nlohmann::json
 UnkeyedValidPathInfo::toJSON(const StoreDirConfig * store, bool includeImpureInfo, PathInfoJsonFormat format) const
 {
     using nlohmann::json;
-    // Existing JSON formats promise a NAR hash. Do not silently change their
-    // contract or encode a Git descriptor as one; a new format can follow.
-    const auto & narHash = requireNarHash();
+    // A Git source path has no NAR: its `narHash` is null, `narSize` 0, and
+    // its object ID is its Git content address (`ca`).
+    if (!narHash)
+        requireGitSourceHash();
 
     if (format == PathInfoJsonFormat::V1)
         assert(store);
@@ -250,9 +251,10 @@ UnkeyedValidPathInfo::toJSON(const StoreDirConfig * store, bool includeImpureInf
 
     jsonObject["storeDir"] = storeDir;
 
-    jsonObject["narHash"] = format == PathInfoJsonFormat::V1
-                                ? static_cast<json>(narHash.to_string(HashFormat::SRI, true))
-                                : static_cast<json>(narHash);
+    jsonObject["narHash"] = !narHash ? static_cast<json>(nullptr)
+                            : format == PathInfoJsonFormat::V1
+                                ? static_cast<json>(narHash->to_string(HashFormat::SRI, true))
+                                : static_cast<json>(*narHash);
 
     jsonObject["narSize"] = narSize;
 
@@ -309,9 +311,11 @@ UnkeyedValidPathInfo UnkeyedValidPathInfo::fromJSON(const StoreDirConfig * store
             else
                 throw Error("'storeDir' field is required in path info JSON format version 2");
         }(),
-        [&] {
-            return format == PathInfoJsonFormat::V1 ? Hash::parseSRI(getString(valueAt(json, "narHash")))
-                                                    : Hash(valueAt(json, "narHash"));
+        [&]() -> std::optional<Hash> {
+            auto * raw = getNullable(valueAt(json, "narHash"));
+            if (!raw)
+                return std::nullopt; // A Git source path; checked below.
+            return format == PathInfoJsonFormat::V1 ? Hash::parseSRI(getString(*raw)) : Hash(*raw);
         }(),
     };
 
@@ -339,6 +343,9 @@ UnkeyedValidPathInfo UnkeyedValidPathInfo::fromJSON(const StoreDirConfig * store
         e.addTrace({}, "while reading key 'ca'");
         throw;
     }
+
+    if (!res.narHash)
+        res.requireGitSourceHash();
 
     if (auto * rawDeriver0 = optionalValueAt(json, "deriver")) {
         if (format == PathInfoJsonFormat::V1) {

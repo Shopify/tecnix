@@ -1615,6 +1615,20 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                 /* Check the content hash (optionally - slow). */
                 printMsg(lvlTalkative, "checking contents of '%s'", printStorePath(i));
 
+                if (i.isGit()) {
+                    // Its Git object ID is its content hash. A provider's
+                    // object is the provider's to repair.
+                    auto current = computeGitSourceHash(i);
+                    if (current != info->requireGitSourceHash()) {
+                        printError(
+                            "Git source path '%s' was modified! it holds Git object '%s'",
+                            printStorePath(i),
+                            current.gitRev());
+                        errors = true;
+                    }
+                    continue;
+                }
+
                 auto hashSink = HashSink(info->requireNarHash().algo);
 
                 dumpPath(toRealPath(i), hashSink);
@@ -1692,7 +1706,13 @@ LocalStore::VerificationResult LocalStore::verifyAllValidPaths(RepairFlag repair
 
     StorePathSet done;
 
-    auto existsInStoreDir = [&](const StorePath & storePath) { return storePathsInStoreDir.count(storePath); };
+    auto existsInStoreDir = [&](const StorePath & storePath) {
+        // A Git source path is in the Git source directory, which may be its
+        // provider's lazy mount: look it up there.
+        if (storePath.isGit())
+            return GitSourceMaterializer::destinationExists(toRealPath(storePath));
+        return storePathsInStoreDir.count(storePath) > 0;
+    };
 
     bool errors = false;
     StorePathSet validPaths;

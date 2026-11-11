@@ -81,9 +81,7 @@ void printClosureDiff(
             uint64_t sum = 0;
             for (auto & [_, paths] : versions)
                 for (auto & [path, _] : paths) {
-                    auto info = store->queryPathInfo(path);
-                    info->requireNarHash();
-                    sum += info->narSize;
+                    sum += store->queryPathInfo(path)->narSize; // 0 for a Git source path
                 }
             return sum;
         };

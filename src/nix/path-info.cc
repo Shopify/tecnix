@@ -23,9 +23,8 @@ static uint64_t getStoreObjectsTotalSize(Store & store, const StorePathSet & clo
 {
     uint64_t totalNarSize = 0;
     for (auto & p : closure) {
-        auto info = store.queryPathInfo(p);
-        info->requireNarHash();
-        totalNarSize += info->narSize;
+        // A Git source path's bytes are its provider's, not the store's: 0.
+        totalNarSize += store.queryPathInfo(p)->narSize;
     }
     return totalNarSize;
 }
@@ -212,10 +211,8 @@ struct CmdPathInfo : StorePathsCommand, MixJSON
                 if (showSize || showClosureSize || showSigs)
                     str << std::string(std::max(0, (int) pathLen - (int) storePathS.size()), ' ');
 
-                if (showSize) {
-                    info->requireNarHash();
+                if (showSize)
                     printSize(str, info->narSize);
-                }
 
                 if (showClosureSize) {
                     StorePathSet closure;

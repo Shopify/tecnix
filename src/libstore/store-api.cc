@@ -992,6 +992,23 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
     return info;
 }
 
+Hash Store::computeGitSourceHash(const StorePath & path)
+{
+    if (!path.isGit())
+        throw Error("'%s' is not a Git source path", printStorePath(path));
+    auto algo = path.hashPart().size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256;
+    auto accessor = getGitSourceFSAccessor(false);
+    if (!accessor)
+        throw Unsupported("store '%s' cannot read Git source paths", config.getHumanReadableURI());
+    CanonPath root(path.to_string());
+    // A blob is a file and a tree a directory. Git hashes a symlink as the
+    // blob of its target, so the ID alone would not tell one from a blob.
+    if (auto st = accessor->maybeLstat(root);
+        st && st->type != SourceAccessor::tRegular && st->type != SourceAccessor::tDirectory)
+        throw Error("Git source path '%s' is not a regular file or directory", printStorePath(path));
+    return git::dumpHash(algo, SourcePath(ref(accessor), root)).hash;
+}
+
 std::map<StorePath, StorePath> copyPaths(
     Store & srcStore,
     Store & dstStore,

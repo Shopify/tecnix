@@ -211,9 +211,24 @@ TEST_F(GitSourcePathInfoTest, rejectsNarDependentRepresentations)
     auto info = gitInfo();
     EXPECT_THROW(info.requireNarHash(), Unsupported);
     EXPECT_THROW(info.fingerprint(store), Unsupported);
-    EXPECT_THROW(info.toJSON(&store, true, PathInfoJsonFormat::V1), Unsupported);
-    EXPECT_THROW(info.toJSON(nullptr, true, PathInfoJsonFormat::V2), Unsupported);
     EXPECT_THROW(NarInfo(info).to_string(store), Unsupported);
+}
+
+TEST_F(GitSourcePathInfoTest, jsonHasNoNarHashAndRoundTrips)
+{
+    auto info = gitInfo();
+    for (auto format : {PathInfoJsonFormat::V1, PathInfoJsonFormat::V2}) {
+        auto json = info.toJSON(&store, true, format);
+        EXPECT_TRUE(json["narHash"].is_null());
+        EXPECT_EQ(json["narSize"], 0);
+        auto decoded = UnkeyedValidPathInfo::fromJSON(&store, nlohmann::json::parse(json.dump()));
+        EXPECT_FALSE(decoded.narHash);
+        EXPECT_EQ(decoded.requireGitSourceHash(), info.requireGitSourceHash());
+        // No NAR hash needs a Git content address.
+        auto bad = json;
+        bad["ca"] = nullptr;
+        EXPECT_THROW(UnkeyedValidPathInfo::fromJSON(&store, bad), Error);
+    }
 }
 
 TEST_F(GitSourcePathInfoTest, workerProtocolRejectsBeforeWritingAnyBytes)

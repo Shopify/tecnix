@@ -126,6 +126,11 @@ struct CmdSign : StorePathsCommand
         size_t added{0};
 
         for (auto & storePath : storePaths) {
+            // A Git source path is addressed by its content and holds no
+            // signatures: nothing to sign.
+            if (storePath.isGit())
+                continue;
+
             auto info = store->queryPathInfo(storePath);
 
             auto info2(*info);

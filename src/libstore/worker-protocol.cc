@@ -78,7 +78,8 @@ void WorkerProto::checkPathInfo(const Version & version, const UnkeyedValidPathI
     if (info.narHash)
         return;
     if (!supportsGitSourceMetadata(version))
-        throw Unsupported("peer cannot represent Git-only source metadata");
+        throw Unsupported(
+            "peer cannot represent Git-only source metadata: the answer involves a Git source path (`/nix/git/<oid>`); enable the 'git-source-imports' experimental feature on the client");
     info.requireGitSourceHash();
 }
 

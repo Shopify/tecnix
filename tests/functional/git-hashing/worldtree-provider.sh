@@ -60,3 +60,58 @@ nix-store --check-validity "$gitDir/$treeOid" 2> /dev/null && fail "record survi
 [[ -d $worldtree/tecnix/objects/$treeOid ]]
 nix-store --realise "$gitDir/$treeOid" > /dev/null
 nix-store --check-validity "$gitDir/$treeOid"
+
+# Tools take Git source paths: no NAR hash (null), size 0, the object ID as
+# the Git content address, and the bytes checked by their Git object ID.
+gitSource="$gitDir/$treeOid"
+user=$(nix-instantiate --eval --read-write-mode --raw \
+    --expr "builtins.toFile \"uses-git-source\" \"\${builtins.storePath \"$gitSource\"}/file\"")
+nix-store -q --references "$user" | grepQuiet -xF "$gitSource"
+[[ $(nix path-info --json --json-format 1 "$gitSource" | jq -c '.[] | [.narHash, .narSize]') == '[null,0]' ]]
+[[ $(nix path-info --json --json-format 2 "$gitSource" | jq -c '.info[] | [.narHash, .narSize, .ca.method]') == '[null,0,"git"]' ]]
+[[ $(nix path-info --json --json-format 1 "$gitSource" | jq -r '.[].ca') == "fixed:git:sha1:"* ]]
+nix path-info --json --json-format 1 -r "$user" | jq -e 'length == 2' > /dev/null
+nix path-info -sS "$user" > /dev/null
+nix path-info --closure-size "$user" > /dev/null
+[[ $(nix-store -q --size "$gitSource") == 0 ]]
+expectStderr 1 nix-store -q --hash "$gitSource" | grepQuiet "is a Git source path: it has no NAR hash"
+nix store diff-closures "$user" "$user" > /dev/null
+nix-store -q --graphml "$user" | grepQuiet "$treeOid"
+# The Git source directory is a link to the provider: dumping goes through it.
+diff <(nix-store --dump "$gitSource") <(nix-store --dump "$worldtree/tecnix/objects/$treeOid")
+nix-store --verify --check-contents
+nix-store --verify-path "$gitSource"
+# A plain verify keeps a Git source record nothing refers to: its path is in
+# the Git source directory, not the store directory.
+other=$(git -C "$repo" rev-parse HEAD:source/sub)
+mkdir -p "$worldtree/tecnix/objects/$other"
+git -C "$repo" archive "$other" | tar -xf - -C "$worldtree/tecnix/objects/$other"
+nix-store --realise "$gitDir/$other" > /dev/null
+nix-store --verify
+nix-store --check-validity "$gitDir/$other" "$gitSource"
+nix store verify -r "$user"
+# A modified object is found by its Git object ID.
+echo changed > "$worldtree/tecnix/objects/$treeOid/file"
+expect 1 nix-store --verify-path "$gitSource"
+expectStderr 1 nix store verify "$gitSource" | grepQuiet "was modified"
+expect 1 nix-store --verify --check-contents
+echo hello > "$worldtree/tecnix/objects/$treeOid/file"
+nix-store --verify-path "$gitSource"
+# Signing skips it: it is addressed by its content.
+nix key generate-secret --key-name test > "$TEST_ROOT/sk"
+nix store sign --key-file "$TEST_ROOT/sk" -r "$user"
+# A derivation's references graph describes it the same way.
+cat > "$TEST_ROOT/graph.nix" <<EOF
+with import ${config_nix};
+mkDerivation {
+  name = "references-graph";
+  __structuredAttrs = true;
+  exportReferencesGraph.closure = [ (builtins.storePath "$user") ];
+  buildCommand = ''cp "\$NIX_ATTRS_JSON_FILE" "''\${outputs[out]}"'';
+}
+EOF
+graph=$(nix-build --no-out-link "$TEST_ROOT/graph.nix")
+jq -e --arg p "$gitSource" '.closure[] | select(.path == $p) | .narHash == null and .narSize == 0' "$graph" > /dev/null
+# A client without the feature is told what to enable.
+expectStderr 1 nix-store -q --references "$user" --option experimental-features nix-command \
+    | grepQuiet "enable the 'git-source-imports' experimental feature on the client"
