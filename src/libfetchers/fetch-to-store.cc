@@ -328,7 +328,7 @@ StorePath fetchToStore(
         // Check before fingerprinting or consulting either legacy cache:
         // fingerprints may hash dirty bytes, and cached NAR identities are
         // not Git identities. getGitObject records semantic source access.
-        experimentalFeatureSettings.require(Xp::GitHashing);
+        experimentalFeatureSettings.require(Xp::GitSourceImports);
         auto source = path.accessor->getGitObject(path.path);
         if (!source)
             throw Error("source path '%s' has no raw Git object identity; refusing to hash or copy it", path);

@@ -25,6 +25,7 @@ mkdir -p "$worldtree/tecnix/objects/$treeOid"
 git -C "$repo" archive "$treeOid" | tar -xf - -C "$worldtree/tecnix/objects/$treeOid"
 
 # Any substituter query for a Git source path would hit this and fail loudly.
+enableFeatures "git-source-imports" # Implies git-hashing.
 printf '\ngit-source-worldtree = %s\nsubstituters = file://%s/no-such-cache\n' \
     "$worldtree" "$TEST_ROOT" >> "$NIX_CONF_DIR/nix.conf"
 killDaemon

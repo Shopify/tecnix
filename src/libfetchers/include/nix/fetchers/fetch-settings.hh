@@ -86,7 +86,10 @@ struct Settings : public Config
         "git-source-imports",
         R"(
           Address source paths by existing raw Git tree/blob IDs instead of NAR
-          hashes. Requires the `git-hashing` experimental feature. Dirty sources are
+          hashes. Requires the `git-source-imports` experimental feature (which
+          implies `git-hashing`). Without this setting, that feature still lets
+          the store hold and substitute Git source paths others produced, while
+          evaluation imports paths ordinarily. Dirty sources are
           snapshotted into Git objects of their current bytes where the Git source
           provider can serve them, and imported ordinarily otherwise. Filtered imports (`builtins.path` with
           `filter`, `builtins.filterSource`), `sha256`, `recursive = false` and

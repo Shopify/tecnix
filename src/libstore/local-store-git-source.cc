@@ -296,7 +296,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     if (!supportsGitSourceImports())
         throw Unsupported(
             "Git source imports require a writable local store and either both daemon-configured executables or git-source-dir-external");
-    experimentalFeatureSettings.require(Xp::GitHashing);
+    experimentalFeatureSettings.require(Xp::GitSourceImports);
     if (gitSourceMaterializer)
         gitSourceMaterializer->validateSource(source); // Also enforced on cache hits.
     else if (source.oid.algo != HashAlgorithm::SHA1 && source.oid.algo != HashAlgorithm::SHA256)

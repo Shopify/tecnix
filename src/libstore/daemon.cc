@@ -1077,7 +1077,7 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
     auto version = WorkerProto::latest;
     if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
         version.features.erase(std::string(WorkerProto::featureProvenance));
-    if (!experimentalFeatureSettings.isEnabled(Xp::GitHashing))
+    if (!experimentalFeatureSettings.isEnabled(Xp::GitSourceImports))
         version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
     if (!trusted || recursive || !store->supportsGitSourceImports() || !WorkerProto::supportsGitSourceMetadata(version))
         version.features.erase(std::string(WorkerProto::featureGitSourceImport));

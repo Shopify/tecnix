@@ -126,7 +126,7 @@ LocalStore::LocalStore(ref<const Config> config)
         if (gitSourceMaterializerSettings.program.get().empty()
             && gitSourceMaterializerSettings.cleanupProgram.get().empty())
             return std::nullopt;
-        experimentalFeatureSettings.require(Xp::GitHashing);
+        experimentalFeatureSettings.require(Xp::GitSourceImports, "the 'git-source-materializer' setting");
         return GitSourceMaterializer(gitSourceMaterializerSettings);
     }())
     , gitSourceExternal(
@@ -162,6 +162,11 @@ LocalStore::LocalStore(ref<const Config> config)
     const auto & gcSettings = localSettings.getGCSettings();
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
+    if (gitSourceExternal)
+        experimentalFeatureSettings.require(
+            Xp::GitSourceImports,
+            gitSourceWorldtree.empty() ? "the 'git-source-dir-external' setting"
+                                       : "the 'git-source-worldtree' setting");
     if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly) {
         if (!gitSourceWorldtree.empty())
             linkGitSourceDirToWorldtree();

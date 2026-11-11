@@ -7,6 +7,7 @@ suites += {
     'fixed.sh',
     'source-import.sh',
     'worldtree-provider.sh',
+    'consume-only.sh',
   ],
   'workdir' : meson.current_source_dir(),
 }

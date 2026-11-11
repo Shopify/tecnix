@@ -553,7 +553,10 @@ template class BaseSetting<std::optional<std::string>>;
 bool ExperimentalFeatureSettings::isEnabled(const ExperimentalFeature & feature) const
 {
     auto & f = experimentalFeatures.get();
-    return std::find(f.begin(), f.end(), feature) != f.end();
+    if (std::find(f.begin(), f.end(), feature) != f.end())
+        return true;
+    // Git source paths are Git-hashed store objects.
+    return feature == Xp::GitHashing && std::find(f.begin(), f.end(), Xp::GitSourceImports) != f.end();
 }
 
 void ExperimentalFeatureSettings::require(const ExperimentalFeature & feature, std::string reason) const

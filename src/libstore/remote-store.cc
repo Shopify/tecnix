@@ -87,7 +87,7 @@ void RemoteStore::initConnection(Connection & conn, const std::map<std::string, 
             auto version = WorkerProto::latest;
             if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
                 version.features.erase(std::string(WorkerProto::featureProvenance));
-            if (!experimentalFeatureSettings.isEnabled(Xp::GitHashing)) {
+            if (!experimentalFeatureSettings.isEnabled(Xp::GitSourceImports)) {
                 version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
                 version.features.erase(std::string(WorkerProto::featureGitSourceImport));
                 version.features.erase(std::string(WorkerProto::featureGitSourceRecipe));
@@ -569,7 +569,7 @@ std::optional<GitSourceRecipe> RemoteStore::queryGitSourceRecipe(const StorePath
 
 StorePath RemoteStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
 {
-    experimentalFeatureSettings.require(Xp::GitHashing);
+    experimentalFeatureSettings.require(Xp::GitSourceImports);
     auto expected = ValidPathInfo::makeGitSource(*this, name, source.oid);
     // Repair may invalidate the old row even if rematerialization then fails.
     invalidatePathInfoCacheFor(expected.path);

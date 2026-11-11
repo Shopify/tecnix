@@ -35,7 +35,7 @@ protected:
         oldCleanup = gitSourceMaterializerSettings.cleanupProgram.get();
         oldGitDir = gitSourceMaterializerSettings.gitDir.get();
         auto features = oldFeatures;
-        features.insert(Xp::GitHashing);
+        features.insert(Xp::GitSourceImports); // Implies git-hashing.
         experimentalFeatureSettings.experimentalFeatures = features;
         createDirs(source.gitDir);
         gitSourceMaterializerSettings.gitDir = source.gitDir.string();

@@ -271,7 +271,7 @@ public:
         TectonixTest::SetUp();
         previousFeatures = experimentalFeatureSettings.experimentalFeatures.get();
         auto enabled = previousFeatures;
-        enabled.insert(Xp::GitHashing);
+        enabled.insert(Xp::GitSourceImports); // Implies git-hashing.
         experimentalFeatureSettings.experimentalFeatures = enabled;
     }
 

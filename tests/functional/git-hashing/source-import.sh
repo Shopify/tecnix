@@ -69,6 +69,7 @@ esac
 HELPER
 } > "$resolver"
 chmod +x "$materializer" "$cleanup" "$resolver"
+enableFeatures "git-source-imports" # Implies git-hashing.
 printf '\ngit-source-materializer = %s\ngit-source-cleanup = %s\ngit-source-materializer-git-dir = %s\n' \
     "$materializer" "$cleanup" "$repo/.git" >> "$NIX_CONF_DIR/nix.conf"
 killDaemon

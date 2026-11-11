@@ -363,7 +363,7 @@ EvalState::EvalState(
     , executor{make_ref<Executor>(settings)}
 {
     if (fetchSettings.gitSourceImports) {
-        experimentalFeatureSettings.require(Xp::GitHashing);
+        experimentalFeatureSettings.require(Xp::GitSourceImports, "the 'git-source-imports' setting");
         auto & roots = fetchSettings.gitSourceRoots.get();
         if (roots.empty())
             throw UsageError("git-source-imports requires at least one git-source-roots directory");
