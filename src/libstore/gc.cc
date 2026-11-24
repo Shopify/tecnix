@@ -548,6 +548,15 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
     if (auto p = getEnv("_NIX_TEST_GC_SYNC_2"))
         readFile(*p);
 
+    /* Synchronisation point for testing, see
+       tests/functional/gc-temp-root-race.sh. Read once, after the walk
+       of the batch that contains the path whose base name is
+       _NIX_TEST_GC_SYNC_3_NAME and before any of it is deleted. A full
+       store path in our environment would make it a runtime root. */
+    auto syncBeforeDelete = getEnv("_NIX_TEST_GC_SYNC_3");
+    auto syncBeforeDeletePath =
+        getEnv("_NIX_TEST_GC_SYNC_3_NAME").transform([](const std::string & name) { return StorePath(name); });
+
     /* Helper function that deletes a path from the store and throws
        GCLimitReached if we've deleted enough garbage. */
     auto deleteFromStore = [&](std::string_view baseName, bool isKnownPath) {
@@ -599,6 +608,7 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
     auto deleteReferrersClosure = [&](const StorePath & start) {
         StorePathSet visited;
         std::queue<StorePath> todo;
+        static bool inTest = getEnv("_NIX_IN_TEST").has_value();
 
         /* Wake up any GC client waiting for deletion of the paths in
            'visited' to finish. */
@@ -665,7 +675,6 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 return markAlive();
             }
 
-            static bool inTest = getEnv("_NIX_IN_TEST").has_value();
             if (!(inTest && options.ignoreLiveness)) {
                 auto hashPart = path->hashPart();
                 auto shared(_shared.lock());
@@ -708,9 +717,61 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 }
             }
         }
+
+        if (syncBeforeDelete && syncBeforeDeletePath && visited.count(*syncBeforeDeletePath))
+            readFile(*std::exchange(syncBeforeDelete, std::nullopt));
+
         for (auto & path : topoSortPaths(visited)) {
-            if (!dead.insert(path).second)
+            if (alive.count(path) || dead.count(path))
                 continue;
+
+            /* The walk above names one path at a time in `pending`, so a
+               client that roots a path of this batch after the walk has
+               checked it gets its ack at once and goes on to use it.
+               Check again right before deleting, under the lock that
+               sets `pending`, so that a client's ack means the path is
+               either kept or already gone. Moving `pending` on wakes the
+               clients waiting for the previous path, whose deletion is
+               done; a client that rooted the walk's last path wakes too,
+               which is safe because that path is checked here before it
+               is deleted. Referrers come before their references here,
+               so nothing a path kept now refers to has been deleted yet;
+               its closure is skipped as alive. */
+            if (shouldDelete && !(inTest && options.ignoreLiveness)) {
+                std::optional<GcRootInfo> root;
+                {
+                    auto hashPart = path.hashPart();
+                    auto shared(_shared.lock());
+                    if (auto i = shared->tempRoots.find(std::string(hashPart)); i != shared->tempRoots.end())
+                        root = i->second;
+                    else {
+                        shared->pending = hashPart;
+                        wakeup.notify_all();
+                    }
+                }
+                if (root) {
+                    if (options.action == GCOptions::gcDeleteSpecific)
+                        throw Error(
+                            "Cannot delete path '%s' because it's in use by '%s'.", printStorePath(start), *root);
+                    debug("cannot delete '%s' because it was rooted during this collection", printStorePath(path));
+                    alive.insert(path);
+                    try {
+                        StorePathSet closure;
+                        computeFSClosure(
+                            path,
+                            closure,
+                            /* flipDirection */ false,
+                            keepOutputs,
+                            keepDerivations);
+                        for (auto & p : closure)
+                            alive.insert(p);
+                    } catch (InvalidPath &) {
+                    }
+                    continue;
+                }
+            }
+
+            dead.insert(path);
             if (shouldDelete) {
                 try {
                     invalidatePathChecked(path);
