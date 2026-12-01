@@ -132,6 +132,7 @@ LocalStore::LocalStore(ref<const Config> config)
     , gitSourceExternal(
           gitSourceMaterializerSettings.external.get() || !gitSourceMaterializerSettings.worldtree.get().empty())
     , gitSourceWorldtree(gitSourceMaterializerSettings.worldtree.get())
+    , gitSourceMaterializerFetches(gitSourceMaterializerSettings.fetches.get())
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -167,6 +168,8 @@ LocalStore::LocalStore(ref<const Config> config)
             Xp::GitSourceImports,
             gitSourceWorldtree.empty() ? "the 'git-source-dir-external' setting"
                                        : "the 'git-source-worldtree' setting");
+    if (gitSourceMaterializerFetches && !gitSourceMaterializer)
+        throw Error("git-source-materializer-fetches requires git-source-materializer and git-source-cleanup");
     if ((gitSourceMaterializer || gitSourceExternal) && !config->readOnly) {
         if (!gitSourceWorldtree.empty())
             linkGitSourceDirToWorldtree();

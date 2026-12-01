@@ -197,6 +197,13 @@ private:
     const bool gitSourceExternal;
     /** `git-source-worldtree`: the Worldtree mount `/nix/git` links into, if any. */
     const std::string gitSourceWorldtree;
+    /**
+     * Set by `restrictGitSourceFetches()`: the client is not trusted, so the
+     * fetching materializer makes no object for it.
+     */
+    std::atomic<bool> gitSourceFetchesRestricted{false};
+    /** `git-source-materializer-fetches`: the materializer makes any committed object. */
+    const bool gitSourceMaterializerFetches;
 
     /** Point the real Git source directory at `<gitSourceWorldtree>/tecnix/objects`. */
     void linkGitSourceDirToWorldtree();
@@ -309,6 +316,8 @@ public:
 
     bool provideGitSource(const StorePath & path) override;
 
+    void restrictGitSourceFetches() override;
+
     std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
     StorePath
     addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
@@ -354,6 +363,15 @@ private:
     void cleanupGitSource(const StorePath & path); // Caller holds the output lock.
     /** Compute a filtered tree from its recipe, verify it, store it in Worldtree. Caller holds the lock. */
     void reproduceGitSource(const GitObjectSource & source);
+    /**
+     * Make `source` at `destination` with the materializer: with
+     * `git-source-materializer-fetches`, a filtered tree is rebuilt from its
+     * base (`rebuildFilteredGitSource`), and anything else is verified by its
+     * Git ID. Caller holds the lock and the marker.
+     */
+    void materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /** Rebuild a filtered tree at `destination` from its base and filter, verified. */
+    void rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
     /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
     void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 

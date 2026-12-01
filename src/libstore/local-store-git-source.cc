@@ -6,6 +6,7 @@
 #include "nix/util/posix-source-accessor.hh"
 #include "nix/util/strings.hh"
 #include "nix/util/worldtree-client.hh"
+#include "nix/util/git.hh"
 
 #include <cstring>
 #ifndef _WIN32
@@ -27,21 +28,45 @@ bool LocalStore::supportsGitSourceImports() const
 
 bool LocalStore::hasGitSourceProvider() const
 {
-    return gitSourceExternal && supportsGitSourceImports();
+    // A fetching materializer can be asked for an object as an external
+    // provider can: it makes any committed one.
+    return (gitSourceExternal || (gitSourceMaterializer && gitSourceMaterializerFetches)) && supportsGitSourceImports();
 }
 
 bool LocalStore::provideGitSource(const StorePath & path)
 {
     if (!path.isGit() || !hasGitSourceProvider())
         return false;
+    auto hex = path.hashPart();
+    auto oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
+    if (!gitSourceExternal) {
+        // A fetching materializer: asking is the import. An object it cannot
+        // make (not committed anywhere it fetches from) is not available here.
+        if (gitSourceFetchesRestricted) {
+            warn(
+                "not asking the Git source materializer for '%s': it fetches with this daemon's identity, for trusted users only",
+                printStorePath(path));
+            return false;
+        }
+        try {
+            addGitSource(StorePath::gitName, GitObjectSource{.oid = oid});
+            return true;
+        } catch (Error & e) {
+            debug("the Git source materializer cannot provide '%s': %s", printStorePath(path), e.msg());
+            return false;
+        }
+    }
     // The lookup is the request: Worldtree fetches a cold object on demand
     // and answers ENOENT only for an object it does not have.
     if (!GitSourceMaterializer::destinationExists(toRealPath(path)))
         return false;
-    auto hex = path.hashPart();
-    auto oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
     addGitSource(StorePath::gitName, GitObjectSource{.oid = oid});
     return true;
+}
+
+void LocalStore::restrictGitSourceFetches()
+{
+    gitSourceFetchesRestricted = true;
 }
 
 void LocalStore::linkGitSourceDirToWorldtree()
@@ -140,6 +165,175 @@ struct WorldtreeObjectTreeAccessor : PosixSourceAccessor
 
 } // namespace
 #endif
+
+namespace {
+
+/** The Git object ID of the file or tree at `path`. */
+Hash gitObjectIdOf(const std::filesystem::path & path, HashAlgorithm algo)
+{
+    return git::dumpHash(algo, SourcePath(makeFSSourceAccessor(path))).hash;
+}
+
+/**
+ * A tree on disk whose identities are computed from its bytes, for
+ * `computeFilteredTree` over a base the materializer made (and Nix verified).
+ */
+struct HashingGitTreeAccessor : PosixSourceAccessor
+{
+    std::filesystem::path base;
+    Hash rootOid;
+
+    HashingGitTreeAccessor(std::filesystem::path root, Hash rootOid)
+        : PosixSourceAccessor(std::filesystem::path(root))
+        , base(std::move(root))
+        , rootOid(rootOid)
+    {
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        if (path.isRoot())
+            return GitObjectSource{.oid = rootOid};
+        auto st = maybeLstat(path);
+        if (!st || (st->type != tDirectory && st->type != tRegular && st->type != tSymlink))
+            return std::nullopt; // Not representable in Git.
+        return GitObjectSource{.oid = gitObjectIdOf(base / std::string(path.rel()), rootOid.algo)};
+    }
+};
+
+/**
+ * Copy what `ignore` keeps of the directory `from` to `to`, as
+ * `computeFilteredTree` keeps it: an ignored entry is skipped (everything
+ * below an ignored directory with it), a symlink is never followed, and a
+ * directory left empty is dropped. Whether anything was kept.
+ */
+bool copyFilteredTree(
+    const std::filesystem::path & from,
+    const std::filesystem::path & to,
+    const tecnix::GitIgnore & ignore,
+    const std::string & rel)
+{
+    std::filesystem::create_directory(to);
+    bool kept = false;
+    for (auto & entry : std::filesystem::directory_iterator(from)) {
+        checkInterrupt();
+        auto name = entry.path().filename().string();
+        auto childRel = rel.empty() ? name : rel + "/" + name;
+        auto status = entry.symlink_status();
+        bool isDir = std::filesystem::is_directory(status);
+        if (ignore.isIgnored(childRel, isDir))
+            continue;
+        auto target = to / name;
+        if (isDir) {
+            if (copyFilteredTree(entry.path(), target, ignore, childRel))
+                kept = true;
+            else
+                std::filesystem::remove(target);
+        } else if (std::filesystem::is_symlink(status)) {
+            std::filesystem::create_symlink(std::filesystem::read_symlink(entry.path()), target);
+            kept = true;
+        } else if (std::filesystem::is_regular_file(status)) {
+            std::filesystem::copy_file(entry.path(), target);
+            bool executable =
+                (status.permissions() & std::filesystem::perms::owner_exec) != std::filesystem::perms::none;
+            std::filesystem::permissions(
+                target, executable ? std::filesystem::perms(0555) : std::filesystem::perms(0444));
+            kept = true;
+        } else
+            throw Error("'%s' cannot be in a Git tree", entry.path().string());
+    }
+    return kept;
+}
+
+/** Make the directories of a rebuilt tree read-only, deepest first. */
+void makeTreeReadOnly(const std::filesystem::path & root)
+{
+    std::vector<std::filesystem::path> dirs{root};
+    for (auto & entry : std::filesystem::recursive_directory_iterator(root))
+        if (entry.is_directory() && !entry.is_symlink())
+            dirs.push_back(entry.path());
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+        std::filesystem::permissions(*it, std::filesystem::perms(0555));
+}
+
+} // namespace
+
+void LocalStore::materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination)
+{
+    if (gitSourceMaterializerFetches && source.origin == GitObjectSource::Origin::Filtered && source.filterBase
+        && *source.filterBase != source.oid) {
+        // No Git server has a filtered tree: it is rebuilt from its base.
+        rebuildFilteredGitSource(source, destination);
+        return;
+    }
+    gitSourceMaterializer->materialize(source, destination);
+    if (gitSourceMaterializerFetches) {
+        // The bytes may have come from the network: only the object asked for
+        // is recorded.
+        auto made = gitObjectIdOf(destination, source.oid.algo);
+        if (made != source.oid)
+            throw Error(
+                "the Git source materializer made Git object '%s' at '%s', not '%s'",
+                made.gitRev(),
+                destination.string(),
+                source.oid.gitRev());
+    }
+}
+
+void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination)
+{
+    assert(source.origin == GitObjectSource::Origin::Filtered && source.filterBase);
+    auto described = printStorePath(StorePath::fromGitObject(source.oid));
+    auto ignore = tecnix::GitIgnore::fromText(source.filterText);
+    if (ignore.text() != source.filterText)
+        throw Error("cannot rebuild '%s': its filter text is not normalized", described);
+
+    // The base is a committed tree: imported as any other, so the materializer
+    // fetches it (and the next filter of it needs nothing).
+    auto basePath = addGitSource(StorePath::gitName, GitObjectSource{.oid = *source.filterBase});
+    auto baseReal = toRealPath(basePath);
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(baseReal)))
+        throw Error("cannot rebuild '%s': its base '%s' is not a tree", described, source.filterBase->gitRev());
+
+    HashingGitTreeAccessor base(baseReal, *source.filterBase);
+    auto filtered = tecnix::computeFilteredTree(base, CanonPath::root, ignore);
+    if (!filtered)
+        throw Error("cannot rebuild '%s': an object identity under its base tree is unavailable", described);
+    if (filtered->oid != source.oid)
+        throw Error(
+            "Git source recipe for '%s' is wrong: filtering '%s' gives '%s'",
+            described,
+            source.filterBase->gitRev(),
+            filtered->oid.gitRev());
+
+    // Copy what the filter keeps beside the destination, check that the copy
+    // is the tree the recipe names, then move it into place. Its directories
+    // become read-only only there: moving a directory needs write access to it
+    // (macOS), and their modes are no part of the Git ID.
+    auto tmp = destination.parent_path() / (".rebuild-" + source.oid.gitRev() + "." + std::to_string(getpid()));
+    deletePath(tmp);
+    try {
+        copyFilteredTree(baseReal, tmp, ignore, "");
+        auto made = gitObjectIdOf(tmp, source.oid.algo);
+        if (made != source.oid)
+            throw Error(
+                "rebuilding '%s' from '%s' gave Git object '%s'",
+                described,
+                source.filterBase->gitRev(),
+                made.gitRev());
+        std::filesystem::rename(tmp, destination);
+    } catch (...) {
+        try {
+            deletePath(tmp);
+        } catch (std::exception & e) {
+            warn("cannot remove '%s': %s", tmp.string(), e.what());
+        }
+        throw;
+    }
+    // A failure here leaves the destination for the caller's cleanup.
+    makeTreeReadOnly(destination);
+    debug("rebuilt '%s' from '%s' (%d new trees)", described, source.filterBase->gitRev(), filtered->newTrees.size());
+}
 
 bool LocalStore::canReproduceGitSources() const
 {
@@ -343,7 +537,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
             if (!GitSourceMaterializer::destinationExists(realPath)) {
                 markGitSource(info.path); // Normally already present.
                 try {
-                    gitSourceMaterializer->materialize(source, realPath);
+                    materializeGitSource(source, realPath);
                 } catch (...) {
                     auto failure = std::current_exception();
                     try {
@@ -373,9 +567,19 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     if (GitSourceMaterializer::destinationExists(realPath))
         throw Error("refusing to replace unregistered, unmanaged destination '%s'", realPath.string());
 
+    // A fetching materializer reads with the daemon's identity: it makes no new
+    // object for an untrusted client. A filtered tree is rebuilt, not fetched,
+    // and its base comes through here.
+    if (gitSourceFetchesRestricted && gitSourceMaterializerFetches
+        && !(source.origin == GitObjectSource::Origin::Filtered && source.filterBase
+             && *source.filterBase != source.oid))
+        throw Error(
+            "cannot make Git object '%s' here: the Git source materializer fetches with this daemon's identity, for trusted users only",
+            source.oid.gitRev());
+
     markGitSource(info.path);
     try {
-        gitSourceMaterializer->materialize(source, realPath);
+        materializeGitSource(source, realPath);
         checkInterrupt();
         registerValidPath(info);
         if (recipe)

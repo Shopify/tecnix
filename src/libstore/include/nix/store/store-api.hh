@@ -579,6 +579,14 @@ public:
     }
 
     /**
+     * Called by the daemon for a connection whose client is not trusted. A
+     * Git source materializer that fetches does so with the daemon's
+     * identity, so it then makes no object for this store: such a client gets
+     * the Git sources already here, or a binary cache's.
+     */
+    virtual void restrictGitSourceFetches() {}
+
+    /**
      * Query substitute info (i.e. references, derivers and download
      * sizes) of a map of paths to their optional ca values. The info of
      * the first succeeding substituter for each path will be returned.

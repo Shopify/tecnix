@@ -97,7 +97,7 @@ Goal::Co PathSubstitutionGoal::init()
                 .msg =
                     worker.store.hasGitSourceProvider()
                         ? HintFmt(
-                              "Git source '%s' is not available: the Git source provider (Worldtree) does not have that object",
+                              "Git source '%s' is not available: the Git source provider does not have that object, and no substituter has a recipe for it",
                               worker.store.printStorePath(storePath))
                         : HintFmt(
                               "Git source '%s' is not available: Git sources are never fetched from substituters, and this store has no Git source provider (daemon setting 'git-source-worldtree')",

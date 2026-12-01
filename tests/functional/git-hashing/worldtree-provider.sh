@@ -51,7 +51,7 @@ nix-store --check-validity "$gitDir/$treeOid"
 expect 1 nix-store -q --hash "$gitDir/$treeOid" # Recorded, not copied: no NAR hash.
 
 # An object Worldtree does not have fails with the provider's answer.
-expectStderr 1 nix-store --realise "$gitDir/$missingOid" | grepQuiet "Worldtree) does not have that object"
+expectStderr 1 nix-store --realise "$gitDir/$missingOid" | grepQuiet "the Git source provider does not have that object"
 grepQuietInverse "no-such-cache" < <(nix-store --realise "$gitDir/$missingOid" 2>&1 || true)
 
 # GC drops only the record; Worldtree keeps serving, so it can be re-recorded.

@@ -103,6 +103,28 @@ struct GitSourceMaterializerSettings : Config
           including those of trusted clients, are ignored.
         )"};
 
+    Setting<bool> fetches{
+        this,
+        false,
+        "git-source-materializer-fetches",
+        R"(
+          The materializer can make any committed Git object on request, for
+          example by fetching it from a Git server (`git-source-fetch-materialize`
+          does). Then:
+
+          - Nix verifies the Git object ID of everything the materializer makes
+            before recording it, since the bytes may come from the network;
+          - substitution and copies ask the materializer for Git source paths
+            they need, as they ask an external provider;
+          - a filtered tree (`builtins.tecnixSource`), which no Git server has,
+            is rebuilt from its recipe: Nix imports its base tree, applies the
+            filter to it and records the result only if its ID is the one the
+            recipe names.
+
+          Requires `git-source-materializer` and `git-source-cleanup`. Client
+          overrides, including those of trusted clients, are ignored.
+        )"};
+
     Setting<std::string> gitDir{
         this,
         "",
