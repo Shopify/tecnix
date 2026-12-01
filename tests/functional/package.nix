@@ -47,6 +47,8 @@ mkMesonDerivation (
       ../../scripts/nix-profile.sh.in
       ../../.version
       ../../tests/functional
+      # The Git-fetching provider's helpers, which git-hashing/fetch-provider.sh runs.
+      ../../misc/git-source
       ./.
     ];
 

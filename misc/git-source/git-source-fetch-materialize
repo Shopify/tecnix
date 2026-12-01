@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# git-source-fetch-materialize OBJECT-ID DESTINATION
+#
+# A Git source materializer (the daemon's `git-source-materializer`) for
+# machines without Worldtree. It makes the Git tree or blob OBJECT-ID at
+# DESTINATION as ordinary read-only files with modification time 1, as in the
+# store, from the daemon's cache repository
+# (GIT_DIR, set by `git-source-materializer-git-dir`), and fetches the object
+# from a Git server when the cache doesn't have it. Use it
+# with `git-source-materializer-fetches = true`, so the daemon verifies what
+# this makes and rebuilds filtered trees itself; this helper never sees a
+# filter.
+#
+# The cache is a bare repository the daemon owns; this makes it if absent.
+# Its Git config says where objects come from:
+#
+#   tecnix.remote      the URL fetched from (needed only to fetch)
+#   tecnix.credential  `none` (default), or `gce`: a Google ID token for the
+#                      VM's service account, from the GCE metadata server
+#   tecnix.audience    that token's audience (needed with `gce`)
+#
+# A machine's own object store (a checkout's) can be listed in the cache's
+# `objects/info/alternates`: an object found there (an unpushed commit's, a
+# checkout's snapshot) is never fetched, and nothing is written there.
+#
+# The daemon runs this with no environment but GIT_DIR, cwd `/` and empty
+# stdin, so the installed command is a wrapper that sets PATH to git, tar,
+# curl and coreutils.
+set -euo pipefail
+
+die() {
+    echo "git-source-fetch-materialize: $*" >&2
+    exit 1
+}
+
+[[ $# == 2 ]] || die "usage: git-source-fetch-materialize OBJECT-ID DESTINATION"
+oid=$1
+dest=$2
+[[ $oid =~ ^[0-9a-f]{40}$ || $oid =~ ^[0-9a-f]{64}$ ]] || die "'$oid' is not a Git object ID"
+[[ $dest == /* ]] || die "the destination '$dest' is not absolute"
+[[ -n ${GIT_DIR:-} ]] || die "GIT_DIR (git-source-materializer-git-dir) must name the cache repository"
+export GIT_DIR
+
+if [[ ! -e $GIT_DIR/HEAD ]]; then
+    format=sha1
+    [[ ${#oid} == 64 ]] && format=sha256
+    git init --quiet --bare --object-format="$format" "$GIT_DIR"
+    # Fetched objects have no ref: no automatic gc may prune them.
+    git config gc.auto 0
+fi
+
+remote=$(git config --get tecnix.remote || true)
+credential=$(git config --get tecnix.credential || echo none)
+audience=$(git config --get tecnix.audience || true)
+
+if ! git cat-file -e "$oid" 2> /dev/null; then
+    [[ -n $remote ]] || die "'$oid' is not in the cache, and tecnix.remote is not set in $GIT_DIR"
+    # The token goes in git's environment, never its arguments, which other
+    # users of the machine can read.
+    case $credential in
+        none) ;;
+        gce)
+            [[ -n $audience ]] || die "tecnix.credential gce needs tecnix.audience"
+            token=$(curl --fail --silent --show-error --max-time 10 -H 'Metadata-Flavor: Google' \
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=$audience&format=full") \
+                || die "cannot get an identity token from the GCE metadata server"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+            export GIT_CONFIG_VALUE_0="Authorization: Bearer $token"
+            ;;
+        *) die "unknown tecnix.credential '$credential' (none or gce)" ;;
+    esac
+    GIT_TERMINAL_PROMPT=0 git -c protocol.version=2 fetch --quiet --no-tags --no-write-fetch-head "$remote" "$oid" \
+        || die "cannot fetch Git object $oid from $remote"
+    unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+    git cat-file -e "$oid" 2> /dev/null || die "$remote sent no Git object $oid"
+fi
+
+case $(git cat-file -t "$oid") in
+    blob)
+        git cat-file blob "$oid" > "$dest"
+        chmod 0444 "$dest"
+        touch -d @1 "$dest"
+        ;;
+    tree)
+        mkdir "$dest"
+        # The blobs' own bytes. `git archive` applies the tree's gitattributes
+        # (export-ignore, export-subst, eol, filters); the repository's
+        # info/attributes overrides them all, as it has precedence over any
+        # in-tree file.
+        mkdir -p "$GIT_DIR/info"
+        neutral='* -text -export-ignore -export-subst -ident -filter -working-tree-encoding !eol'
+        [[ $(cat "$GIT_DIR/info/attributes" 2> /dev/null) == "$neutral" ]] \
+            || printf '%s\n' "$neutral" > "$GIT_DIR/info/attributes"
+        git -c core.autocrlf=false archive --format=tar "$oid" \
+            | tar -x -f - -C "$dest" --no-same-owner
+        find "$dest" -type f -perm -u+x -exec chmod 0555 {} +
+        find "$dest" -type f ! -perm -u+x -exec chmod 0444 {} +
+        find "$dest" -type d -exec chmod 0555 {} +
+        # git archive dates a tree's entries now: the same object would differ
+        # from one materialization to the next.
+        find "$dest" -exec touch -h -d @1 {} +
+        ;;
+    *) die "Git object $oid is not a tree or a blob" ;;
+esac
