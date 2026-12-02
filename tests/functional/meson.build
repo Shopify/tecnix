@@ -91,6 +91,7 @@ suites = [
       'hash-convert.sh',
       'hash-path.sh',
       'gc-non-blocking.sh',
+      'gc-temp-root-race.sh',
       'check.sh',
       'nix-shell.sh',
       'check-refs.sh',
