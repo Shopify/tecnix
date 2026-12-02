@@ -204,6 +204,13 @@ private:
     std::atomic<bool> gitSourceFetchesRestricted{false};
     /** `git-source-materializer-fetches`: the materializer makes any committed object. */
     const bool gitSourceMaterializerFetches;
+    /**
+     * Local mode: the `git-source-imports` feature with no provider setting.
+     * `/nix/git` is a plain directory of the daemon's, holding only objects
+     * fetched from binary caches (verified) or rebuilt from recipes. It
+     * imports nothing by object ID alone.
+     */
+    const bool gitSourceLocal;
 
     /** Point the real Git source directory at `<gitSourceWorldtree>/tecnix/objects`. */
     void linkGitSourceDirToWorldtree();
@@ -322,6 +329,11 @@ public:
     StorePath
     addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
 
+    bool acceptsGitSourceNars() const override;
+
+    void addGitSourceFromNar(
+        const StorePath & path, Source & nar, std::string_view from, RepairFlag repair = NoRepair) override;
+
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
     void
@@ -372,6 +384,8 @@ private:
     void materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
     /** Rebuild a filtered tree at `destination` from its base and filter, verified. */
     void rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /** Remove a Git source path's bytes: the materializer's cleanup, or (local mode) Nix's own. */
+    void removeGitSourceBytes(const std::filesystem::path & realPath);
     /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
     void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 

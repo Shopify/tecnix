@@ -9,6 +9,7 @@ suites += {
     'worldtree-provider.sh',
     'consume-only.sh',
     'fetch-provider.sh',
+    'cache-objects.sh',
   ],
   'workdir' : meson.current_source_dir(),
 }

@@ -134,14 +134,18 @@ static asio::awaitable<void> querySubstitutablePathInfosAsync(
     const StorePathCAMap & allPaths,
     SubstitutablePathInfos & infos)
 {
-    // Git source paths are never asked of substituters. With a provider
+    // Git source paths have no `.narinfo` to ask for. With a provider
     // (Worldtree) they are obtainable without a download, independent of
-    // `substitute`: the provider is not a binary cache.
+    // `substitute`: the provider is not a binary cache. A store that fetches
+    // Git objects from binary caches assumes they do (sizes unknown), as
+    // `querySubstitutablePaths` does.
     StorePathCAMap paths;
     for (auto & [path, ca] : allPaths)
         if (!path.isGit())
             paths.emplace(path, ca);
-        else if (store.hasGitSourceProvider())
+        else if (
+            store.hasGitSourceProvider()
+            || (store.acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
             infos.insert_or_assign(path, SubstitutablePathInfo{.downloadSize = 0, .narSize = 0});
 
     if (!settings.getWorkerSettings().useSubstitutes)

@@ -176,6 +176,13 @@ private:
     /** `<oid>.gitsource`: the recipe of a Git source path. */
     std::string gitSourceRecipeFileFor(const StorePath & path);
 
+    /**
+     * `git/<oid>.nar`: a Git source path's object as an uncompressed NAR, which
+     * a server may send with an HTTP `Content-Encoding`. Nix never writes one:
+     * a cache serves them from its own Git objects.
+     */
+    std::string gitSourceNarFileFor(const StorePath & path);
+
     void writeNarInfo(ref<NarInfo> narInfo);
 
     /**
@@ -211,6 +218,10 @@ public:
     addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair) override;
 
     std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
+
+    bool hasGitSourceNar(const StorePath & path) override;
+
+    void gitSourceNarFromPath(const StorePath & path, Sink & sink) override;
 
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;

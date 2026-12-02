@@ -561,8 +561,9 @@ public:
 
     /**
      * Whether this store can record Git source paths (`/nix/git/<oid>`) on
-     * demand from a provider such as a Worldtree mount. Git source paths are
-     * never fetched from substituters.
+     * demand from a provider such as a Worldtree mount. Stores that keep the
+     * bytes themselves may also fetch them from binary caches
+     * (`acceptsGitSourceNars()`).
      */
     virtual bool hasGitSourceProvider() const
     {
@@ -675,6 +676,47 @@ public:
     virtual StorePath addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair)
     {
         unsupported("addGitSource");
+    }
+
+    /**
+     * Whether this store keeps the bytes of its Git source paths itself and
+     * rebuilds filtered trees from their recipes, so that a Git object fetched
+     * as a NAR from a binary cache can be verified by its Git ID and recorded
+     * (`addGitSourceFromNar()`). A store whose `/nix/git` is an external
+     * provider's (Worldtree) never does.
+     */
+    virtual bool acceptsGitSourceNars() const
+    {
+        return false;
+    }
+
+    /**
+     * Record the Git source path `path` from `nar`, the NAR serialisation of
+     * its object, only if those files hash to its Git object ID. `from` names
+     * where the NAR came from, for errors.
+     */
+    virtual void
+    addGitSourceFromNar(const StorePath & path, Source & nar, std::string_view from, RepairFlag repair = NoRepair)
+    {
+        unsupported("addGitSourceFromNar");
+    }
+
+    /**
+     * Whether this store, as a substituter, serves the object of the Git
+     * source path `path` as a NAR (a binary cache's `git/<oid>.nar`). A Git ID
+     * is verified by whoever records it, so no signature is involved.
+     */
+    virtual bool hasGitSourceNar(const StorePath & path)
+    {
+        return false;
+    }
+
+    /**
+     * Write the NAR `hasGitSourceNar()` says this store serves to `sink`.
+     */
+    virtual void gitSourceNarFromPath(const StorePath & path, Sink & sink)
+    {
+        unsupported("gitSourceNarFromPath");
     }
 
     /**

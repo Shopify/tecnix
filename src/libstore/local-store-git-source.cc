@@ -7,6 +7,7 @@
 #include "nix/util/strings.hh"
 #include "nix/util/worldtree-client.hh"
 #include "nix/util/git.hh"
+#include "nix/util/archive.hh"
 
 #include <cstring>
 #ifndef _WIN32
@@ -21,6 +22,18 @@ bool LocalStore::supportsGitSourceImports() const
     // Overlay stores need their own lifecycle implementation.
     return (gitSourceMaterializer.has_value() || gitSourceExternal) && !config->getReadOnly()
            && typeid(*this) == typeid(LocalStore);
+#else
+    return false;
+#endif
+}
+
+bool LocalStore::acceptsGitSourceNars() const
+{
+#ifndef _WIN32
+    // Not a non-fetching materializer's: its helper owns how filtered trees
+    // are made, and Nix would rebuild them itself.
+    return (gitSourceLocal || (gitSourceMaterializer && gitSourceMaterializerFetches)) && !gitSourceExternal
+           && !config->getReadOnly() && typeid(*this) == typeid(LocalStore);
 #else
     return false;
 #endif
@@ -245,27 +258,61 @@ bool copyFilteredTree(
     return kept;
 }
 
-/** Make the directories of a rebuilt tree read-only, deepest first. */
-void makeTreeReadOnly(const std::filesystem::path & root)
+/** Make a regular file read-only (0444), or 0555 if it is executable. */
+void makeFileReadOnly(const std::filesystem::path & path, std::filesystem::file_status status)
 {
+    bool executable = (status.permissions() & std::filesystem::perms::owner_exec) != std::filesystem::perms::none;
+    std::filesystem::permissions(path, executable ? std::filesystem::perms(0555) : std::filesystem::perms(0444));
+}
+
+/**
+ * Canonicalise a Git object Nix wrote, as the store's paths are: files in a
+ * tree 0444 or 0555 (their tree entry's mode), a blob on its own 0444 (a blob
+ * ID has no mode), directories 0555 (deepest first, so it can still walk
+ * them), and the modification time of every entry 1, symlinks' too, so a
+ * builder sees the same metadata wherever the object came from.
+ */
+void canonicaliseGitSource(const std::filesystem::path & root)
+{
+    constexpr time_t mtime = 1; // As canonicalisePathMetaData sets it.
+    auto status = std::filesystem::symlink_status(root);
+    if (std::filesystem::is_regular_file(status)) {
+        std::filesystem::permissions(root, std::filesystem::perms(0444));
+        return setWriteTime(root, mtime, mtime, false);
+    }
+    if (!std::filesystem::is_directory(status))
+        return;
     std::vector<std::filesystem::path> dirs{root};
-    for (auto & entry : std::filesystem::recursive_directory_iterator(root))
-        if (entry.is_directory() && !entry.is_symlink())
+    for (auto & entry : std::filesystem::recursive_directory_iterator(root)) {
+        auto st = entry.symlink_status();
+        if (std::filesystem::is_directory(st)) {
             dirs.push_back(entry.path());
-    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+            continue;
+        }
+        if (std::filesystem::is_regular_file(st))
+            makeFileReadOnly(entry.path(), st);
+        setWriteTime(entry.path(), mtime, mtime, std::filesystem::is_symlink(st));
+    }
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
         std::filesystem::permissions(*it, std::filesystem::perms(0555));
+        setWriteTime(*it, mtime, mtime, false);
+    }
 }
 
 } // namespace
 
 void LocalStore::materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination)
 {
-    if (gitSourceMaterializerFetches && source.origin == GitObjectSource::Origin::Filtered && source.filterBase
-        && *source.filterBase != source.oid) {
+    if ((gitSourceMaterializerFetches || gitSourceLocal) && source.origin == GitObjectSource::Origin::Filtered
+        && source.filterBase && *source.filterBase != source.oid) {
         // No Git server has a filtered tree: it is rebuilt from its base.
         rebuildFilteredGitSource(source, destination);
         return;
     }
+    if (!gitSourceMaterializer)
+        throw Error(
+            "Git object '%s' is not here, and this store has no Git source provider to make it (it can only be fetched from a binary cache)",
+            source.oid.gitRev());
     gitSourceMaterializer->materialize(source, destination);
     if (gitSourceMaterializerFetches) {
         // The bytes may have come from the network: only the object asked for
@@ -331,8 +378,115 @@ void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const 
         throw;
     }
     // A failure here leaves the destination for the caller's cleanup.
-    makeTreeReadOnly(destination);
+    canonicaliseGitSource(destination);
     debug("rebuilt '%s' from '%s' (%d new trees)", described, source.filterBase->gitRev(), filtered->newTrees.size());
+}
+
+void LocalStore::removeGitSourceBytes(const std::filesystem::path & realPath)
+{
+    if (gitSourceMaterializer)
+        gitSourceMaterializer->cleanup(realPath);
+    else if (gitSourceLocal)
+        deletePath(realPath); // Makes read-only directories writable; follows no symlink.
+    else
+        throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
+}
+
+void LocalStore::addGitSourceFromNar(const StorePath & path, Source & nar, std::string_view from, RepairFlag repair)
+{
+    if (!path.isGit())
+        throw Error("'%s' is not a Git source path", printStorePath(path));
+    if (!acceptsGitSourceNars())
+        throw Unsupported(
+            "this store does not keep Git source bytes itself, so it cannot record a Git object from a NAR");
+    experimentalFeatureSettings.require(Xp::GitSourceImports);
+    auto hex = path.hashPart();
+    GitObjectSource source{
+        .oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256)};
+    if (gitSourceMaterializer)
+        gitSourceMaterializer->validateSource(source);
+    auto info = ValidPathInfo::makeGitSource(*this, StorePath::gitName, source.oid);
+    assert(info.path == path);
+    auto realPath = toRealPath(path);
+    createDirs(realPath.parent_path());
+    createDirs(gitSourceLock(path).parent_path());
+
+    addTempRoot(path); // Before the lock: cooperate with an active GC.
+    PathLocks lock({gitSourceLock(path)});
+    lock.setDeletion(true);
+    invalidatePathInfoCacheFor(path);
+    auto existing = maybeQueryPathInfo(path);
+    if (existing && (existing->ca != info.ca || !existing->references.empty() || existing->narHash))
+        throw Error("existing Git source record does not match the requested Git object");
+    if (existing && repair) {
+        prepareGitSourceDeletion(path);
+        invalidatePathChecked(path);
+        existing.reset();
+    }
+    if (existing) {
+        if (GitSourceMaterializer::destinationExists(realPath)) {
+            GitSourceMaterializer::checkReady(realPath);
+            return;
+        }
+        markGitSource(path); // The record outlived its bytes; normally already marked.
+    } else {
+        // A marker without validity is an interrupted attempt: never reuse it.
+        if (hasGitSourceMarker(path))
+            cleanupGitSource(path);
+        if (GitSourceMaterializer::destinationExists(realPath))
+            throw Error("refusing to replace unregistered, unmanaged destination '%s'", realPath.string());
+        markGitSource(path);
+    }
+
+    // Unpack beside the destination; only the object asked for is moved into
+    // place. A NAR can hold what no Git tree does, and Git modes are all a NAR
+    // keeps of the files' metadata: the Git ID check covers both.
+    auto tmp = realPath.parent_path() / (".fetch-" + source.oid.gitRev() + "." + std::to_string(getpid()));
+    try {
+        deletePath(tmp);
+        try {
+            restorePath(tmp, nar);
+            // A blob is a file and a tree a directory. Git hashes a symlink as
+            // the blob of its target, so the ID check alone would take one.
+            auto type = std::filesystem::symlink_status(tmp).type();
+            if (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::directory)
+                throw Error(
+                    "the NAR of '%s' from '%s' is not a regular file or directory", printStorePath(path), from);
+            auto made = gitObjectIdOf(tmp, source.oid.algo);
+            if (made != source.oid)
+                throw Error(
+                    "the NAR of '%s' from '%s' is Git object '%s'", printStorePath(path), from, made.gitRev());
+            std::filesystem::rename(tmp, realPath);
+        } catch (...) {
+            try {
+                deletePath(tmp);
+            } catch (std::exception & e) {
+                warn("cannot remove '%s': %s", tmp.string(), e.what());
+            }
+            throw;
+        }
+        canonicaliseGitSource(realPath);
+        checkInterrupt();
+        if (!existing)
+            registerValidPath(info);
+    } catch (...) {
+        auto failure = std::current_exception();
+        invalidatePathInfoCacheFor(path);
+        try {
+            if (existing) {
+                // The record stays: remove only bytes it may not vouch for.
+                if (GitSourceMaterializer::destinationExists(realPath))
+                    removeGitSourceBytes(realPath);
+            } else if (!isValidPathUncached(path))
+                cleanupGitSource(path);
+        } catch (std::exception & cleanupError) {
+            warn(
+                "Git source cleanup failed for '%s'; retaining lifecycle marker for retry: %s",
+                realPath.string(),
+                cleanupError.what());
+        }
+        std::rethrow_exception(failure);
+    }
 }
 
 bool LocalStore::canReproduceGitSources() const
@@ -459,7 +613,7 @@ void LocalStore::prepareGitSourceDeletion(const StorePath & path)
         if (!info || info->narHash)
             return;
     }
-    if (!gitSourceMaterializer && !gitSourceExternal)
+    if (!gitSourceMaterializer && !gitSourceExternal && !gitSourceLocal)
         throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
     // Must survive invalidation: GC removes the validity row before deleting.
     if (!marked)
@@ -470,10 +624,8 @@ void LocalStore::cleanupGitSource(const StorePath & path)
 {
     if (gitSourceExternal) {
         // The external provider owns the bytes: drop only Nix's record of them.
-    } else if (!gitSourceMaterializer)
-        throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
-    else
-        gitSourceMaterializer->cleanup(toRealPath(path));
+    } else
+        removeGitSourceBytes(toRealPath(path));
     std::error_code ec;
     // The recipe first: a marker without a record is retried, a recipe is not.
     std::filesystem::remove(gitSourceRecipeFile(path), ec);
@@ -487,7 +639,9 @@ void LocalStore::cleanupGitSource(const StorePath & path)
 
 StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
 {
-    if (!supportsGitSourceImports())
+    // Local mode makes no object from its ID alone; it records objects already
+    // here and rebuilds filtered trees from bases already here.
+    if (!supportsGitSourceImports() && !acceptsGitSourceNars())
         throw Unsupported(
             "Git source imports require a writable local store and either both daemon-configured executables or git-source-dir-external");
     experimentalFeatureSettings.require(Xp::GitSourceImports);
@@ -542,7 +696,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
                     auto failure = std::current_exception();
                     try {
                         // Remove partial output; the record and marker stay.
-                        gitSourceMaterializer->cleanup(realPath);
+                        removeGitSourceBytes(realPath);
                     } catch (std::exception & cleanupError) {
                         warn("Git source cleanup failed for '%s': %s", realPath.string(), cleanupError.what());
                     }

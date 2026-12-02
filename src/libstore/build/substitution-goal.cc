@@ -45,6 +45,37 @@ Goal::Done PathSubstitutionGoal::doneFailure(ExitCode result, BuildResult::Failu
     return res;
 }
 
+/**
+ * Fetch the object of the Git source path `path` as a NAR from the first
+ * substituter that serves it, into a store that verifies it by Git ID. A
+ * substituter's failure, including a NAR of another object, is a warning: the
+ * next one is tried, as for ordinary paths.
+ */
+static bool fetchGitSourceNar(Worker & worker, const StorePath & path, RepairFlag repair)
+{
+    if (!worker.store.acceptsGitSourceNars())
+        return false;
+    for (const auto & sub : worker.getSubstituters()) {
+        try {
+            if (!sub->hasGitSourceNar(path))
+                continue;
+            Activity act(
+                *logger,
+                lvlInfo,
+                actUnknown,
+                fmt("fetching Git object '%s' from '%s'",
+                    worker.store.printStorePath(path),
+                    sub->config.getHumanReadableURI()));
+            auto source = sinkToSource([&](Sink & sink) { sub->gitSourceNarFromPath(path, sink); });
+            worker.store.addGitSourceFromNar(path, *source, sub->config.getHumanReadableURI(), repair);
+            return true;
+        } catch (Error & e) {
+            logWarning(e.info());
+        }
+    }
+    return false;
+}
+
 Goal::Co PathSubstitutionGoal::init()
 {
     trace("init");
@@ -60,16 +91,18 @@ Goal::Co PathSubstitutionGoal::init()
         throw Error(
             "cannot substitute path '%s' - no write access to the Nix store", worker.store.printStorePath(storePath));
 
-    /* Git source paths (`/nix/git/<oid>`) are never fetched from
-       substituters: binary caches cannot serve them. A store with a Git
-       source provider (a Worldtree mount) records the object if the provider
-       has it; Worldtree fetches just that object on demand. */
+    /* Git source paths (`/nix/git/<oid>`) have no `.narinfo`: their identity
+       is their Git object ID. A store with a Git source provider (a Worldtree
+       mount, a fetching materializer) records the object if the provider has
+       it. A store that keeps the bytes itself may fetch them from a binary
+       cache that serves `git/<oid>.nar`, verified by Git ID. */
     if (storePath.isGit()) {
-        if (worker.store.provideGitSource(storePath))
+        if (worker.store.provideGitSource(storePath) || fetchGitSourceNar(worker, storePath, repair))
             co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
-        /* Not in Worldtree: a filtered tree may be reproducible from a
-           recipe a binary cache publishes. A wrong recipe is an error. */
-        if (worker.store.hasGitSourceProvider())
+        /* A filtered tree may be reproducible from a recipe a binary cache
+           publishes, and its base fetched as above. A wrong recipe is an
+           error. */
+        if (worker.store.hasGitSourceProvider() || worker.store.acceptsGitSourceNars())
             for (const auto & sub : worker.getSubstituters()) {
                 std::optional<GitSourceRecipe> recipe;
                 try {
@@ -87,21 +120,35 @@ Goal::Co PathSubstitutionGoal::init()
                     fmt("reproducing '%s' from its recipe in '%s'",
                         worker.store.printStorePath(storePath),
                         sub->config.getHumanReadableURI()));
+                if (worker.store.acceptsGitSourceNars() && recipe->base) {
+                    auto base = StorePath::fromGitObject(*recipe->base);
+                    if (!worker.store.isValidPath(base) && !worker.store.provideGitSource(base))
+                        fetchGitSourceNar(worker, base, NoRepair);
+                }
                 worker.store.addGitSourceCopy(storePath, recipe, repair);
                 co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
             }
+        auto path = worker.store.printStorePath(storePath);
         co_return doneFailure(
             ecFailed,
             BuildResult::Failure{{
                 .status = BuildResult::Failure::NoSubstituters,
                 .msg =
-                    worker.store.hasGitSourceProvider()
+                    worker.store.acceptsGitSourceNars()
+                        ? (worker.store.hasGitSourceProvider()
+                               ? HintFmt(
+                                     "Git source '%s' is not available: the Git source provider does not have that object, no substituter serves it, and none has a recipe for it",
+                                     path)
+                               : HintFmt(
+                                     "Git source '%s' is not available: no substituter serves that object, and none has a recipe for it",
+                                     path))
+                    : worker.store.hasGitSourceProvider()
                         ? HintFmt(
                               "Git source '%s' is not available: the Git source provider does not have that object, and no substituter has a recipe for it",
-                              worker.store.printStorePath(storePath))
+                              path)
                         : HintFmt(
-                              "Git source '%s' is not available: Git sources are never fetched from substituters, and this store has no Git source provider (daemon setting 'git-source-worldtree')",
-                              worker.store.printStorePath(storePath)),
+                              "Git source '%s' is not available: this store keeps no Git sources (it has no Git source provider, such as the daemon setting 'git-source-worldtree', and does not fetch them from substituters without the 'git-source-imports' experimental feature)",
+                              path),
             }});
     }
 

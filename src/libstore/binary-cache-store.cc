@@ -555,6 +555,22 @@ std::string BinaryCacheStore::gitSourceRecipeFileFor(const StorePath & path)
     return std::string(path.hashPart()) + ".gitsource";
 }
 
+std::string BinaryCacheStore::gitSourceNarFileFor(const StorePath & path)
+{
+    return "git/" + std::string(path.hashPart()) + ".nar";
+}
+
+bool BinaryCacheStore::hasGitSourceNar(const StorePath & path)
+{
+    return path.isGit() && fileExists(gitSourceNarFileFor(path));
+}
+
+void BinaryCacheStore::gitSourceNarFromPath(const StorePath & path, Sink & sink)
+{
+    assert(path.isGit());
+    getFile(gitSourceNarFileFor(path), sink);
+}
+
 void BinaryCacheStore::addGitSourceCopy(
     const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair)
 {

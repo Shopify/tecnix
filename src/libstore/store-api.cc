@@ -433,13 +433,16 @@ StorePathSet Store::queryDerivationOutputs(const StorePath & path)
 
 StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
 {
-    // Git source paths are never asked of substituters; a provider
-    // (Worldtree) supplies them independent of `substitute`.
+    // Git source paths have no `.narinfo` to ask for. A provider (Worldtree)
+    // supplies them independent of `substitute`; a store that fetches Git
+    // objects from binary caches (`git/<oid>.nar`) assumes they do, rather
+    // than probing each cache for each tree, and fails at fetch time if not.
     StorePathSet res, remaining;
     for (auto & i : paths)
         if (!i.isGit())
             remaining.insert(i);
-        else if (hasGitSourceProvider())
+        else if (
+            hasGitSourceProvider() || (acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
             res.insert(i);
 
     if (remaining.empty() || !settings.getWorkerSettings().useSubstitutes)
