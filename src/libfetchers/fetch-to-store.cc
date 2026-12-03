@@ -286,6 +286,20 @@ bool isGitSourceLocation(const fetchers::Settings & settings, std::string_view l
     return false;
 }
 
+/**
+ * Whether the Git object of `path` holds all that Nix copies of it. A blob ID
+ * has no mode: an executable on its own would lose its executable bit, and a
+ * symlink on its own would become a file holding its target. Those stay
+ * ordinary store paths; a tree keeps the modes of its entries. A missing path
+ * is the Git import's to report.
+ */
+bool gitObjectKeepsAll(const SourcePath & path)
+{
+    auto st = path.maybeLstat();
+    return !st
+           || (st->type != SourceAccessor::tSymlink && !(st->type == SourceAccessor::tRegular && st->isExecutable));
+}
+
 } // namespace
 
 bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & path)
@@ -321,10 +335,10 @@ StorePath fetchToStore(
     }
     // A filter or flat ingestion asks for Nix semantics: an ordinary store
     // path, inside `git-source-roots` too. Only plain recursive imports are
-    // Git objects.
+    // Git objects, and only of what an object holds all of (`gitObjectKeepsAll`).
     bool plainImport =
         !filter && (method == ContentAddressMethod::Raw::NixArchive || method == ContentAddressMethod::Raw::Git);
-    if (location && plainImport && isGitSourceLocation(settings, *location)) {
+    if (location && plainImport && isGitSourceLocation(settings, *location) && gitObjectKeepsAll(path)) {
         // Check before fingerprinting or consulting either legacy cache:
         // fingerprints may hash dirty bytes, and cached NAR identities are
         // not Git identities. getGitObject records semantic source access.

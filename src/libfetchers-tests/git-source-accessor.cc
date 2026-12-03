@@ -263,6 +263,49 @@ TEST_F(GitSourceImportTest, filters_flat_ingestion_and_hash_requests_are_ordinar
     EXPECT_EQ(source->lookups, 1u);
 }
 
+TEST_F(GitSourceImportTest, executables_and_symlinks_on_their_own_are_ordinary_imports)
+{
+    // A blob ID has no mode: on its own, an executable would lose its
+    // executable bit and a symlink would become a file holding its target.
+    struct Located : MemorySourceAccessor
+    {
+        size_t lookups = 0;
+
+        std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+        {
+            return std::filesystem::path("/roots/repo") / std::string(path.rel());
+        }
+
+        std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+        {
+            lookups++;
+            return GitObjectSource{
+                .oid = Hash::parseNonSRIUnprefixed("1111111111111111111111111111111111111111", HashAlgorithm::SHA1)};
+        }
+    };
+
+    auto source = make_ref<Located>();
+    source->addFile(CanonPath("dir/file"), "contents");
+    {
+        MemorySink sink{*source};
+        sink.createRegularFile(CanonPath("dir/run"), [](auto & file) {
+            file.isExecutable();
+            file("#!/bin/sh\n");
+        });
+        sink.createSymlink(CanonPath("dir/link"), "file");
+    }
+    auto import = [&](std::string_view rel) {
+        return fetchToStore(settings, *store, {source, CanonPath(rel)}, FetchMode::DryRun, "input");
+    };
+    EXPECT_FALSE(import("dir/run").isGit());
+    EXPECT_FALSE(import("dir/link").isGit());
+    EXPECT_EQ(source->lookups, 0u); // Git identity was never consulted.
+    // A plain file is its blob, and a tree keeps the modes of its entries.
+    EXPECT_TRUE(import("dir/file").isGit());
+    EXPECT_TRUE(import("dir").isGit());
+    EXPECT_EQ(source->lookups, 2u);
+}
+
 TEST_F(GitSourceImportTest, paths_outside_roots_use_ordinary_imports)
 {
     auto memory = make_ref<MemorySourceAccessor>();

@@ -12,12 +12,14 @@ mkdir -p "$repo/source" "$repo/.meta" "$repo/.git/info"
 printf '%s\n' '{"//source":{"id":"W-100001"}}' > "$repo/.meta/manifest.json"
 printf '%s\n' W-100001 > "$repo/.git/info/sparse-checkout-roots"
 printf '%s\n' hello > "$repo/source/blob"
-chmod +x "$repo/source/blob"
+printf '#!/bin/sh\necho hi\n' > "$repo/source/run"
+chmod +x "$repo/source/run"
 ln -s blob "$repo/source/link"
 git -C "$repo" add .
 git -C "$repo" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -m fixture
 revision=$(git -C "$repo" rev-parse HEAD)
 blobOid=$(git -C "$repo" rev-parse HEAD:source/blob)
+runOid=$(git -C "$repo" rev-parse HEAD:source/run)
 treeOid=$(git -C "$repo" rev-parse HEAD:source)
 
 # Both helpers have absolute interpreters/tools: the daemon supplies no PATH.
@@ -106,7 +108,7 @@ expectStderr 1 nix-instantiate --eval --option git-source-imports true --expr 1 
 # Git sources live beside the store, named by object ID only.
 [[ $blob == "$(dirname "$NIX_STORE_DIR")/git/$blobOid" ]]
 [[ $(cat "$blob") == hello ]]
-[[ ! -x "$blob" ]] # Raw standalone blob identity has no executable bit.
+[[ ! -x "$blob" ]] # A blob on its own is 0444.
 [[ $(cat "$repo/.git/materializations") == "$blobOid" ]]
 [[ $(import_path source/blob) == "$blob" ]]
 [[ $(wc -l < "$repo/.git/materializations") -eq 1 ]]
@@ -125,7 +127,7 @@ rm "$blob"
 # Trees preserve their Git entry modes; querying a tagged record uses the
 # negotiated protocol, including after daemon restart.
 tree=$(import_path source)
-[[ -x "$tree/blob" && -L "$tree/link" ]]
+[[ -x "$tree/run" && ! -x "$tree/blob" && -L "$tree/link" ]]
 [[ $(tail -n 1 "$repo/.git/materializations") == "$treeOid" ]]
 # A restart must not re-materialize a present, recorded source.
 materializations=$(wc -l < "$repo/.git/materializations")
@@ -133,6 +135,24 @@ killDaemon
 startDaemon
 [[ $(import_path source/blob) == "$blob" ]]
 [[ $(wc -l < "$repo/.git/materializations") -eq $materializations ]]
+
+# On its own, an executable or a symlink stays an ordinary store path, since a
+# blob ID has no mode; a build runs the imported script itself.
+run=$(import_path source/run)
+[[ $run == "$NIX_STORE_DIR"/* && -x $run && $(cat "$run") == "$(cat "$repo/source/run")" ]]
+link=$(import_path source/link)
+[[ $link == "$NIX_STORE_DIR"/* && -L $link && $(readlink "$link") == blob ]]
+ran=$(nix-build --no-out-link \
+    --option git-source-imports true --option git-source-object-resolver "$resolver" \
+    --option git-source-roots "$repo" --option tectonix-git-dir "$repo/.git" \
+    --option tectonix-git-sha "$revision" --option tectonix-checkout-path "$repo" \
+    -E "with import ${config_nix}; let script = builtins.path { path = builtins.toPath \"$repo/source/run\"; }; in mkDerivation {
+          name = \"runs-imported-script\";
+          buildCommand = \"\${script} > \$out\";
+        }")
+[[ $(cat "$ran") == hi ]]
+nix-store --delete "$ran" "$(nix-store -q --deriver "$ran")" "$run" "$link"
+grep -qxF "$runOid" "$repo/.git/materializations" && fail "the materializer made the script"
 
 # A build output that embeds a Git source path references it (reference
 # scanning matches hex object IDs), so GC keeps the source alive.
@@ -170,7 +190,7 @@ eval_expr() {
         --option tectonix-git-sha "$revision" --option tectonix-checkout-path "$repo" \
         --expr "$1" | jq -r .
 }
-filteredOid=$(printf '100755 blob %s\tblob\n' "$blobOid" | git -C "$repo" mktree)
+filteredOid=$(printf '100644 blob %s\tblob\n100755 blob %s\trun\n' "$blobOid" "$runOid" | git -C "$repo" mktree)
 filtered=$(eval_expr "toString (builtins.tecnixSource { path = builtins.toPath \"$repo/source\"; ignore = [ \"link\" ]; })")
 [[ $filtered == "$(dirname "$NIX_STORE_DIR")/git/$filteredOid" ]]
 grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
