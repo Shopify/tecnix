@@ -5,9 +5,9 @@
 # repository standing in for a Git server) into a daemon-owned cache, written as plain
 # files dated 1 as in the store and verified by Git ID; filtered trees are
 # rebuilt from their recipes, blank filter lines included, for imports,
-# substitution and copies; an untrusted client makes nothing fetch; a repair
-# makes a corrupted object again; a wrong recipe or a materializer that makes
-# the wrong object records nothing.
+# substitution, copies and repairs; an untrusted client makes nothing fetch; a
+# repair makes a corrupted object again; a wrong recipe or a materializer that
+# makes the wrong object records nothing.
 
 source common.sh
 requireGit
@@ -220,6 +220,32 @@ chmod a-w "$gitDir/$treeOid/a.txt" "$gitDir/$treeOid"
 nix-store --store local --verify --check-contents --repair
 cmp "$gitDir/$treeOid/a.txt" <(git -C "$repo" cat-file blob "$treeOid:a.txt")
 nix-store --verify --check-contents
+# A filtered tree that no binary cache publishes is rebuilt from the recipe
+# kept here. A rebuild that fails keeps the record and that recipe. No server
+# has the tree: the checkout, where mktree wrote it, is no alternate here.
+mv "$gitCache/objects/info/alternates" "$TEST_ROOT/alternates"
+! cached "$filteredOid"
+nix-store --realise "$gitDir/$filteredOid"
+grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
+mv "$binaryCache/$filteredOid.gitsource" "$TEST_ROOT/published.gitsource"
+for oid in "$treeOid" "$filteredOid"; do
+    chmod u+w "$gitDir/$oid" "$gitDir/$oid/a.txt"
+    echo corrupt > "$gitDir/$oid/a.txt"
+    chmod a-w "$gitDir/$oid/a.txt" "$gitDir/$oid"
+done
+expectStderr 1 nix-store --store local --repair-path "$gitDir/$filteredOid" \
+    | grepQuiet "cannot repair '$gitDir/$filteredOid' with the Git source materializer: Git source recipe for '$gitDir/$filteredOid' is wrong"
+valid "$gitDir/$filteredOid"
+[[ ! -e $gitDir/.rebuild-$filteredOid ]]
+grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
+nix-store --store local --repair-path "$gitDir/$treeOid"
+nix-store --store local --repair-path "$gitDir/$filteredOid"
+cmp "$gitDir/$filteredOid/a.txt" <(git -C "$repo" cat-file blob "$treeOid:a.txt")
+[[ ! -e $gitDir/$filteredOid/ignored && -z $(find "$gitDir/$filteredOid" -newermt @1) ]]
+grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
+nix-store --verify --check-contents
+mv "$TEST_ROOT/published.gitsource" "$binaryCache/$filteredOid.gitsource"
+mv "$TEST_ROOT/alternates" "$gitCache/objects/info/alternates"
 
 # 10. A materializer that makes the wrong object records nothing.
 {

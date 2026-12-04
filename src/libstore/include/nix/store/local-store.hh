@@ -382,8 +382,17 @@ private:
      * Git ID. Caller holds the lock and the marker.
      */
     void materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /** Whether this store rebuilds `source` from its base: a filtered tree, where Nix writes the bytes. */
+    bool rebuildsGitSource(const GitObjectSource & source) const;
     /** Rebuild a filtered tree at `destination` from its base and filter, verified. */
     void rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /**
+     * Rebuild a filtered tree from its base and filter in its staging
+     * directory, check its Git ID, and return that directory. Caller holds the lock.
+     */
+    std::filesystem::path stageFilteredGitSource(const GitObjectSource & source);
+    /** Move a staged copy to `destination`, then make it read-only there. */
+    void moveGitSourceIntoPlace(const std::filesystem::path & staged, const std::filesystem::path & destination);
     /** Remove a Git source path's bytes: the materializer's cleanup, or (local mode) Nix's own. */
     void removeGitSourceBytes(const std::filesystem::path & realPath);
     /**

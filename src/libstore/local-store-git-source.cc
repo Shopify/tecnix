@@ -55,6 +55,7 @@ bool LocalStore::provideGitSource(const StorePath & path, RepairFlag repair)
     if (!gitSourceExternal) {
         // A fetching materializer: asking is the import. An object it cannot
         // make (not committed anywhere it fetches from) is not available here.
+        // A filtered tree is rebuilt from the recipe this store keeps.
         if (gitSourceFetchesRestricted) {
             warn(
                 "not asking the Git source materializer for '%s': it fetches with this daemon's identity, for trusted users only",
@@ -62,11 +63,11 @@ bool LocalStore::provideGitSource(const StorePath & path, RepairFlag repair)
             return false;
         }
         try {
-            addGitSource(StorePath::gitName, GitObjectSource{.oid = oid}, repair);
+            addGitSourceCopy(path, queryGitSourceRecipe(path), repair);
             return true;
         } catch (Error & e) {
             if (repair)
-                warn("cannot repair '%s' with the Git source materializer: %s", printStorePath(path), e.msg());
+                warn("cannot repair '%s' with the Git source materializer: %s", printStorePath(path), e.info().msg);
             else
                 debug("the Git source materializer cannot provide '%s': %s", printStorePath(path), e.msg());
             return false;
@@ -316,8 +317,7 @@ void canonicaliseGitSource(const std::filesystem::path & root)
 
 void LocalStore::materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination)
 {
-    if ((gitSourceMaterializerFetches || gitSourceLocal) && source.origin == GitObjectSource::Origin::Filtered
-        && source.filterBase && *source.filterBase != source.oid) {
+    if (rebuildsGitSource(source)) {
         // No Git server has a filtered tree: it is rebuilt from its base.
         rebuildFilteredGitSource(source, destination);
         return;
@@ -340,7 +340,18 @@ void LocalStore::materializeGitSource(const GitObjectSource & source, const std:
     }
 }
 
+bool LocalStore::rebuildsGitSource(const GitObjectSource & source) const
+{
+    return (gitSourceMaterializerFetches || gitSourceLocal) && source.origin == GitObjectSource::Origin::Filtered
+           && source.filterBase && *source.filterBase != source.oid;
+}
+
 void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination)
+{
+    moveGitSourceIntoPlace(stageFilteredGitSource(source), destination);
+}
+
+std::filesystem::path LocalStore::stageFilteredGitSource(const GitObjectSource & source)
 {
     assert(source.origin == GitObjectSource::Origin::Filtered && source.filterBase);
     auto described = printStorePath(StorePath::fromGitObject(source.oid));
@@ -366,10 +377,10 @@ void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const 
             source.filterBase->gitRev(),
             filtered->oid.gitRev());
 
-    // Copy what the filter keeps beside the destination, check that the copy
-    // is the tree the recipe names, then move it into place. Its directories
-    // become read-only only there: moving a directory needs write access to it
-    // (macOS), and their modes are no part of the Git ID.
+    // Copy what the filter keeps beside the destination and check that the
+    // copy is the tree the recipe names. Its directories become read-only only
+    // in place: moving a directory needs write access to it (macOS), and their
+    // modes are no part of the Git ID.
     auto tmp = gitSourceStaging(StorePath::fromGitObject(source.oid), "rebuild");
     deletePath(tmp);
     try {
@@ -381,7 +392,6 @@ void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const 
                 described,
                 source.filterBase->gitRev(),
                 made.gitRev());
-        std::filesystem::rename(tmp, destination);
     } catch (...) {
         try {
             deletePath(tmp);
@@ -390,9 +400,24 @@ void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const 
         }
         throw;
     }
+    debug("rebuilt '%s' from '%s' (%d new trees)", described, source.filterBase->gitRev(), filtered->newTrees.size());
+    return tmp;
+}
+
+void LocalStore::moveGitSourceIntoPlace(const std::filesystem::path & staged, const std::filesystem::path & destination)
+{
+    try {
+        std::filesystem::rename(staged, destination);
+    } catch (...) {
+        try {
+            deletePath(staged);
+        } catch (std::exception & e) {
+            warn("cannot remove '%s': %s", staged.string(), e.what());
+        }
+        throw;
+    }
     // A failure here leaves the destination for the caller's cleanup.
     canonicaliseGitSource(destination);
-    debug("rebuilt '%s' from '%s' (%d new trees)", described, source.filterBase->gitRev(), filtered->newTrees.size());
 }
 
 void LocalStore::removeGitSourceBytes(const std::filesystem::path & realPath)
@@ -737,10 +762,38 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
                 recordGitSourceRecipe(info.path, *recipe);
             return info.path;
         }
-        // PoC repair deliberately refuses a referenced source. Do not drop
-        // reference edges or leave a validity row pointing at partial output.
-        prepareGitSourceDeletion(info.path);
-        invalidatePathChecked(info.path);
+        // A filtered tree is rebuilt before its record goes, so a base that is
+        // not available or a wrong recipe leaves the record and its recipe.
+        std::optional<std::filesystem::path> rebuilt;
+        if (rebuildsGitSource(source))
+            rebuilt = stageFilteredGitSource(source);
+        try {
+            // PoC repair deliberately refuses a referenced source. Do not drop
+            // reference edges or leave a validity row pointing at partial output.
+            prepareGitSourceDeletion(info.path);
+            invalidatePathChecked(info.path);
+            if (rebuilt) {
+                // The recipe file stays. A failure from here leaves the
+                // marker, which the next import or GC cleans up.
+                removeGitSourceBytes(realPath);
+                auto staged = std::move(*rebuilt);
+                rebuilt.reset();
+                moveGitSourceIntoPlace(staged, realPath);
+                registerValidPath(info);
+                if (recipe)
+                    recordGitSourceRecipe(info.path, *recipe);
+                return info.path;
+            }
+        } catch (...) {
+            if (rebuilt) {
+                try {
+                    deletePath(*rebuilt);
+                } catch (std::exception & e) {
+                    warn("cannot remove '%s': %s", rebuilt->string(), e.what());
+                }
+            }
+            throw;
+        }
     }
 
     // A marker without validity is an interrupted/failed attempt. Never reuse
