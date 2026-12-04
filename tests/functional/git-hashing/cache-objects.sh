@@ -83,6 +83,14 @@ eval_expr() {
 valid() { nix-store --check-validity "$1" 2> /dev/null; }
 datedAsInTheStore() { [[ -z $(find "$1" -newermt @1) ]]; }
 noLeftovers() { [[ -z $(find "$gitDir" -mindepth 1 -maxdepth 1 -name '.*') ]]; }
+# What a daemon killed while it unpacked or rebuilt an object leaves: the
+# object's lifecycle marker and a partial copy beside its destination.
+killedAttempt() {
+    mkdir -p "$gitDir/.$1-$2/sub" "$NIX_STATE_DIR/git-source-materializations"
+    echo partial > "$gitDir/.$1-$2/sub/part"
+    chmod -R a-w "$gitDir/.$1-$2"
+    touch "$NIX_STATE_DIR/git-source-materializations/$2"
+}
 
 enableFeatures "git-source-imports"
 cat >> "$NIX_CONF_DIR/nix.conf" <<EOF
@@ -141,7 +149,10 @@ nix-store --delete "$tree"
 ! valid "$tree" && [[ ! -e $tree ]]
 
 # 4. A filtered tree no cache serves: rebuilt from its recipe, with its base
-# fetched from the cache first.
+# fetched from the cache first. What a killed unpack of the base and a killed
+# rebuild left beside their destinations goes first.
+killedAttempt fetch "$treeOid"
+killedAttempt rebuild "$filteredOid"
 nix-store --realise "$gitDir/$filteredOid"
 valid "$gitDir/$filteredOid" && valid "$tree"
 [[ ! -e $gitDir/$filteredOid/ignored && ! -e $gitDir/$filteredOid/README.md && -x $gitDir/$filteredOid/run.sh ]]
@@ -209,3 +220,9 @@ expectStderr 1 nix-store --realise "$gitDir/$missingOid" | grepQuiet "no substit
 expectStderr 1 eval_expr "toString (builtins.path { path = builtins.toPath \"$repo/source\"; })" \
     | grepQuiet "peer does not support Git source imports"
 
+# 11. GC removes what killed attempts left of objects nobody asks for again.
+killedAttempt fetch "$missingOid"
+killedAttempt rebuild "$wrongOid"
+nix-store --gc
+noLeftovers
+[[ ! -e $NIX_STATE_DIR/git-source-materializations/$missingOid && ! -e $NIX_STATE_DIR/git-source-materializations/$wrongOid ]]

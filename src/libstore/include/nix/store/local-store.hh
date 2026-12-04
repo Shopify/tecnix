@@ -386,6 +386,15 @@ private:
     void rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
     /** Remove a Git source path's bytes: the materializer's cleanup, or (local mode) Nix's own. */
     void removeGitSourceBytes(const std::filesystem::path & realPath);
+    /**
+     * Where Nix unpacks (`use` "fetch") or rebuilds ("rebuild") `path`
+     * beside its destination before it moves it into place. One name for each
+     * object: the caller holds the object's lock, so it is the caller's, and
+     * the next holder removes what a killed process left.
+     */
+    std::filesystem::path gitSourceStaging(const StorePath & path, std::string_view use);
+    /** Remove what an unpack or a rebuild of `path` left before its rename. Caller holds the lock. */
+    void removeGitSourceStaging(const StorePath & path);
     /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
     void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 

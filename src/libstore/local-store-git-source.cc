@@ -370,7 +370,7 @@ void LocalStore::rebuildFilteredGitSource(const GitObjectSource & source, const 
     // is the tree the recipe names, then move it into place. Its directories
     // become read-only only there: moving a directory needs write access to it
     // (macOS), and their modes are no part of the Git ID.
-    auto tmp = destination.parent_path() / (".rebuild-" + source.oid.gitRev() + "." + std::to_string(getpid()));
+    auto tmp = gitSourceStaging(StorePath::fromGitObject(source.oid), "rebuild");
     deletePath(tmp);
     try {
         copyFilteredTree(baseReal, tmp, ignore, "");
@@ -403,6 +403,20 @@ void LocalStore::removeGitSourceBytes(const std::filesystem::path & realPath)
         deletePath(realPath); // Makes read-only directories writable; follows no symlink.
     else
         throw Unsupported("Git source cleanup requires the daemon-configured Git source executables");
+}
+
+std::filesystem::path LocalStore::gitSourceStaging(const StorePath & path, std::string_view use)
+{
+    return toRealPath(path).parent_path() / ("." + std::string(use) + "-" + std::string(path.hashPart()));
+}
+
+void LocalStore::removeGitSourceStaging(const StorePath & path)
+{
+    // Nix unpacks NARs and rebuilds filtered trees only in these modes.
+    if (!gitSourceLocal && !gitSourceMaterializerFetches)
+        return;
+    for (auto use : {"fetch", "rebuild"})
+        deletePath(gitSourceStaging(path, use));
 }
 
 void LocalStore::addGitSourceFromNar(const StorePath & path, Source & nar, std::string_view from, RepairFlag repair)
@@ -454,7 +468,7 @@ void LocalStore::addGitSourceFromNar(const StorePath & path, Source & nar, std::
     // Unpack beside the destination; only the object asked for is moved into
     // place. A NAR can hold what no Git tree does, and Git modes are all a NAR
     // keeps of the files' metadata: the Git ID check covers both.
-    auto tmp = realPath.parent_path() / (".fetch-" + source.oid.gitRev() + "." + std::to_string(getpid()));
+    auto tmp = gitSourceStaging(path, "fetch");
     try {
         deletePath(tmp);
         try {
@@ -637,8 +651,10 @@ void LocalStore::cleanupGitSource(const StorePath & path)
 {
     if (gitSourceExternal) {
         // The external provider owns the bytes: drop only Nix's record of them.
-    } else
+    } else {
         removeGitSourceBytes(toRealPath(path));
+        removeGitSourceStaging(path);
+    }
     std::error_code ec;
     // The recipe first: a marker without a record is retried, a recipe is not.
     std::filesystem::remove(gitSourceRecipeFile(path), ec);
