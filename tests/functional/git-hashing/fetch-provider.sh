@@ -5,8 +5,9 @@
 # repository standing in for a Git server) into a daemon-owned cache, written as plain
 # files dated 1 as in the store and verified by Git ID; filtered trees are
 # rebuilt from their recipes, blank filter lines included, for imports,
-# substitution and copies; an untrusted client makes nothing fetch; a wrong
-# recipe or a materializer that makes the wrong object records nothing.
+# substitution and copies; an untrusted client makes nothing fetch; a repair
+# makes a corrupted object again; a wrong recipe or a materializer that makes
+# the wrong object records nothing.
 
 source common.sh
 requireGit
@@ -202,7 +203,25 @@ startDaemon
 nix-store --realise "$gitDir/$treeOid"
 valid "$gitDir/$treeOid"
 
-# 9. A materializer that makes the wrong object records nothing.
+# 9. A repair makes a corrupted object again and checks its Git ID. Only a
+# local store repairs, as for any store path.
+chmod u+w "$gitDir/$treeOid" "$gitDir/$treeOid/a.txt"
+echo corrupt > "$gitDir/$treeOid/a.txt"
+chmod a-w "$gitDir/$treeOid/a.txt" "$gitDir/$treeOid"
+expectStderr 1 nix-store --verify --check-contents | grepQuiet "Git source path '$gitDir/$treeOid' was modified"
+nix-store --store local --repair-path "$gitDir/$treeOid"
+cmp "$gitDir/$treeOid/a.txt" <(git -C "$repo" cat-file blob "$treeOid:a.txt")
+[[ $(metadata "$gitDir/$treeOid") == "$treeMetadata" ]]
+nix-store --verify --check-contents
+# So does a verification that repairs.
+chmod u+w "$gitDir/$treeOid" "$gitDir/$treeOid/a.txt"
+echo corrupt > "$gitDir/$treeOid/a.txt"
+chmod a-w "$gitDir/$treeOid/a.txt" "$gitDir/$treeOid"
+nix-store --store local --verify --check-contents --repair
+cmp "$gitDir/$treeOid/a.txt" <(git -C "$repo" cat-file blob "$treeOid:a.txt")
+nix-store --verify --check-contents
+
+# 10. A materializer that makes the wrong object records nothing.
 {
     printf '#!%s\n' "$(type -P bash)"
     printf 'export PATH=%q\n' "$PATH"

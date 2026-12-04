@@ -1621,15 +1621,18 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                 printMsg(lvlTalkative, "checking contents of '%s'", printStorePath(i));
 
                 if (i.isGit()) {
-                    // Its Git object ID is its content hash. A provider's
-                    // object is the provider's to repair.
+                    // Its Git object ID is its content hash. A repair asks
+                    // its provider, which checks an object it cannot write.
                     auto current = computeGitSourceHash(i);
                     if (current != info->requireGitSourceHash()) {
                         printError(
                             "Git source path '%s' was modified! it holds Git object '%s'",
                             printStorePath(i),
                             current.gitRev());
-                        errors = true;
+                        if (repair)
+                            repairPath(i);
+                        else
+                            errors = true;
                     }
                     continue;
                 }

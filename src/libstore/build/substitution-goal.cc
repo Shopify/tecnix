@@ -97,7 +97,7 @@ Goal::Co PathSubstitutionGoal::init()
        it. A store that keeps the bytes itself may fetch them from a binary
        cache that serves `git/<oid>.nar`, verified by Git ID. */
     if (storePath.isGit()) {
-        if (worker.store.provideGitSource(storePath) || fetchGitSourceNar(worker, storePath, repair))
+        if (worker.store.provideGitSource(storePath, repair) || fetchGitSourceNar(worker, storePath, repair))
             co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
         /* A filtered tree may be reproducible from a recipe a binary cache
            publishes, and its base fetched as above. A wrong recipe is an

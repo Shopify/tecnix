@@ -321,7 +321,7 @@ public:
 
     bool hasGitSourceProvider() const override;
 
-    bool provideGitSource(const StorePath & path) override;
+    bool provideGitSource(const StorePath & path, RepairFlag repair = NoRepair) override;
 
     void restrictGitSourceFetches() override;
 

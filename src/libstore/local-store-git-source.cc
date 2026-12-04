@@ -46,7 +46,7 @@ bool LocalStore::hasGitSourceProvider() const
     return (gitSourceExternal || (gitSourceMaterializer && gitSourceMaterializerFetches)) && supportsGitSourceImports();
 }
 
-bool LocalStore::provideGitSource(const StorePath & path)
+bool LocalStore::provideGitSource(const StorePath & path, RepairFlag repair)
 {
     if (!path.isGit() || !hasGitSourceProvider())
         return false;
@@ -62,10 +62,13 @@ bool LocalStore::provideGitSource(const StorePath & path)
             return false;
         }
         try {
-            addGitSource(StorePath::gitName, GitObjectSource{.oid = oid});
+            addGitSource(StorePath::gitName, GitObjectSource{.oid = oid}, repair);
             return true;
         } catch (Error & e) {
-            debug("the Git source materializer cannot provide '%s': %s", printStorePath(path), e.msg());
+            if (repair)
+                warn("cannot repair '%s' with the Git source materializer: %s", printStorePath(path), e.msg());
+            else
+                debug("the Git source materializer cannot provide '%s': %s", printStorePath(path), e.msg());
             return false;
         }
     }
@@ -73,6 +76,16 @@ bool LocalStore::provideGitSource(const StorePath & path)
     // and answers ENOENT only for an object it does not have.
     if (!GitSourceMaterializer::destinationExists(toRealPath(path)))
         return false;
+    if (repair) {
+        // The provider owns these bytes, and Nix never writes them: a repair
+        // can only check them.
+        auto served = computeGitSourceHash(path);
+        if (served != oid)
+            throw Error(
+                "cannot repair '%s': the external Git source directory serves Git object '%s' there, and only its provider can change it",
+                printStorePath(path),
+                served.gitRev());
+    }
     addGitSource(StorePath::gitName, GitObjectSource{.oid = oid});
     return true;
 }

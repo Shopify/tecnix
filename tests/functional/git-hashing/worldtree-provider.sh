@@ -95,8 +95,14 @@ echo changed > "$worldtree/tecnix/objects/$treeOid/file"
 expect 1 nix-store --verify-path "$gitSource"
 expectStderr 1 nix store verify "$gitSource" | grepQuiet "was modified"
 expect 1 nix-store --verify --check-contents
+# Nix never writes Worldtree's bytes: a repair only checks them.
+expectStderr 1 nix-store --store local --repair-path "$gitSource" \
+    | grepQuiet "cannot repair '$gitSource': the external Git source directory serves Git object"
+expectStderr 1 nix-store --store local --verify --check-contents --repair \
+    | grepQuiet "cannot repair '$gitSource': the external Git source directory serves Git object"
 echo hello > "$worldtree/tecnix/objects/$treeOid/file"
 nix-store --verify-path "$gitSource"
+nix-store --store local --repair-path "$gitSource"
 # Signing skips it: it is addressed by its content.
 nix key generate-secret --key-name test > "$TEST_ROOT/sk"
 nix store sign --key-file "$TEST_ROOT/sk" -r "$user"

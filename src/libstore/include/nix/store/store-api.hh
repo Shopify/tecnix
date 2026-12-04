@@ -572,9 +572,11 @@ public:
 
     /**
      * Record the Git source path `path` if the provider has its object.
+     * With `repair`, a provider that writes the object makes it again, and
+     * the object of one whose bytes this store cannot write is checked.
      * @return false if there is no provider or it lacks the object.
      */
-    virtual bool provideGitSource(const StorePath & path)
+    virtual bool provideGitSource(const StorePath & path, RepairFlag repair = NoRepair)
     {
         return false;
     }
