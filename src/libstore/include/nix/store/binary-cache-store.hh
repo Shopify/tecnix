@@ -183,6 +183,17 @@ private:
      */
     std::string gitSourceNarFileFor(const StorePath & path);
 
+    /**
+     * `git/<oid>.published`: says a closure published here names the committed
+     * Git object (or a filtered tree published here is built from it), so a
+     * server that generates `git/<oid>.nar` for this cache's readers may serve
+     * it. A marker, not the object: it holds only the object ID.
+     */
+    std::string gitSourcePublishedFileFor(const StorePath & path);
+
+    /** Write `path`'s published marker, unless it exists (or `repair`). */
+    void markGitSourcePublished(const StorePath & path, RepairFlag repair);
+
     void writeNarInfo(ref<NarInfo> narInfo);
 
     /**

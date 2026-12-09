@@ -182,7 +182,8 @@ grep -Fx "$tree" "$repo/.git/cleanups"
 [[ ! -e "$NIX_STATE_DIR/git-source-materializations/$(basename "$tree")" ]]
 
 # Binary caches get recipes, never bytes: a filtered tree is published as
-# `<oid>.gitsource` (base tree and filter text), a committed one not at all.
+# `<oid>.gitsource` (base tree and filter text), a committed one only as a
+# `git/<oid>.published` marker (as is a filtered tree's base).
 eval_expr() {
     nix-instantiate --eval --strict --json --read-write-mode \
         --option git-source-imports true --option git-source-object-resolver "$resolver" \
@@ -200,6 +201,8 @@ grep -qxF "GitObject: $filteredOid" "$cache/$filteredOid.gitsource"
 grep -qxF "GitBase: $treeOid" "$cache/$filteredOid.gitsource"
 [[ $(grep '^GitFilter: ' "$cache/$filteredOid.gitsource" | cut -d' ' -f2 | base64 -d) == link ]]
 [[ ! -e "$cache/$treeOid.gitsource" && ! -e "$cache/$treeOid.narinfo" && ! -e "$cache/$filteredOid.narinfo" ]]
+grep -qxF "GitObject: $treeOid" "$cache/git/$treeOid.published"
+[[ ! -e "$cache/git/$filteredOid.published" ]]
 # An output that refers to it is published with the Git reference.
 filteredUser=$(nix-build --no-out-link \
     --option git-source-imports true --option git-source-object-resolver "$resolver" \
@@ -232,4 +235,5 @@ dirtyTree=$(import_path source)
 grep -qxF 'GitSnapshot: 1' "$NIX_STATE_DIR/git-source-recipes/$(basename "$dirtyTree")"
 nix copy --to "file://$cache" "$dirtyTree" 2>&1 | grepQuiet "snapshot of uncommitted files"
 [[ ! -e "$cache/$(basename "$dirtyTree").gitsource" ]]
+[[ ! -e "$cache/git/$(basename "$dirtyTree").published" ]]
 git -C "$repo" checkout -- source/blob

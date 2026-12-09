@@ -571,12 +571,30 @@ void BinaryCacheStore::gitSourceNarFromPath(const StorePath & path, Sink & sink)
     getFile(gitSourceNarFileFor(path), sink);
 }
 
+std::string BinaryCacheStore::gitSourcePublishedFileFor(const StorePath & path)
+{
+    return "git/" + std::string(path.hashPart()) + ".published";
+}
+
+void BinaryCacheStore::markGitSourcePublished(const StorePath & path, RepairFlag repair)
+{
+    assert(path.isGit());
+    auto file = gitSourcePublishedFileFor(path);
+    if (!repair && fileExists(file))
+        return;
+    upsertFile(file, "GitObject: " + std::string(path.hashPart()) + "\n", "text/plain");
+}
+
 void BinaryCacheStore::addGitSourceCopy(
     const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair)
 {
     assert(path.isGit());
-    if (!recipe)
-        return; // Committed: every reader's provider has it.
+    if (!recipe) {
+        // Committed: every reader's provider has it. Only mark it published,
+        // so a Git object server for this cache's readers serves it.
+        markGitSourcePublished(path, repair);
+        return;
+    }
     if (recipe->isSnapshot()) {
         warn(
             "not publishing '%s' to '%s': it is a snapshot of uncommitted files, which no other machine can reproduce",
@@ -584,6 +602,9 @@ void BinaryCacheStore::addGitSourceCopy(
             config.getHumanReadableURI());
         return;
     }
+    // A reader rebuilds a filtered tree from its base, so the base is published too.
+    if (recipe->base)
+        markGitSourcePublished(StorePath::fromGitObject(*recipe->base), repair);
     auto file = gitSourceRecipeFileFor(path);
     if (!repair && fileExists(file))
         return;

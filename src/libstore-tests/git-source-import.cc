@@ -406,6 +406,19 @@ TEST_F(GitSourceImportTest, binaryCachesGetRecipesNeverBytes)
     for (auto & git : {committed, filtered, snapshot})
         EXPECT_FALSE(pathExists(cacheDir / (std::string(git.hashPart()) + ".narinfo")));
 
+    // Published markers: the committed object and the filtered tree's base,
+    // which a reader fetches to rebuild it; never a snapshot or a filtered tree.
+    auto marked = [&](const StorePath & p) {
+        return pathExists(cacheDir / "git" / (std::string(p.hashPart()) + ".published"));
+    };
+    EXPECT_TRUE(marked(committed));
+    EXPECT_TRUE(marked(StorePath::fromGitObject(base)));
+    EXPECT_FALSE(marked(filtered));
+    EXPECT_FALSE(marked(snapshot));
+    EXPECT_EQ(
+        readFile(cacheDir / "git" / (std::string(committed.hashPart()) + ".published")),
+        "GitObject: " + std::string(committed.hashPart()) + "\n");
+
     auto published = cache->queryPathInfo(output);
     EXPECT_EQ(published->references, (StorePathSet{committed, filtered, snapshot}));
     EXPECT_EQ(cache->queryGitSourceRecipe(filtered), (GitSourceRecipe{.base = base, .filter = "build/\n"}));
