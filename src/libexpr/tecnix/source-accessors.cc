@@ -656,8 +656,7 @@ const std::string & getManifestContent(const EvalState & state)
             // Unrecorded, as getTecnixManifestJson reads it: callers record the
             // manifest entries they observe. No EvalState is const; this
             // function keeps its const signature for its many callers.
-            accessorData(state)->tectonixManifestContent =
-                readTecnixManifestUnrecorded(const_cast<EvalState &>(state));
+            accessorData(state)->tectonixManifestContent = readTecnixManifestUnrecorded(const_cast<EvalState &>(state));
             return;
         }
 

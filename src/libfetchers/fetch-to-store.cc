@@ -296,8 +296,7 @@ bool isGitSourceLocation(const fetchers::Settings & settings, std::string_view l
 bool gitObjectKeepsAll(const SourcePath & path)
 {
     auto st = path.maybeLstat();
-    return !st
-           || (st->type != SourceAccessor::tSymlink && !(st->type == SourceAccessor::tRegular && st->isExecutable));
+    return !st || (st->type != SourceAccessor::tSymlink && !(st->type == SourceAccessor::tRegular && st->isExecutable));
 }
 
 } // namespace

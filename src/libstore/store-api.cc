@@ -441,8 +441,7 @@ StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
     for (auto & i : paths)
         if (!i.isGit())
             remaining.insert(i);
-        else if (
-            hasGitSourceProvider() || (acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
+        else if (hasGitSourceProvider() || (acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
             res.insert(i);
 
     if (remaining.empty() || !settings.getWorkerSettings().useSubstitutes)

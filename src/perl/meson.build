@@ -181,12 +181,18 @@ if get_option('tests').enabled()
   yath_rc_conf = configuration_data()
   yath_rc_conf.set('lib_dir', lib_dir)
   # yath runs test files with its own module search path, not Perl's build-time @INC.
-  foreach module : ['dbi', 'dbd_sqlite']
+  foreach module : [ 'dbi', 'dbd_sqlite' ]
     module_path = get_option(module + '_path')
     yath_rc_conf.set(module + '_path', module_path)
     # Nix installs XS modules below site_perl/<version>/<archname>.
-    yath_rc_conf.set(module + '_version_path', join_paths(module_path, perl_version))
-    yath_rc_conf.set(module + '_arch_path', join_paths(module_path, perl_version, perl_archname))
+    yath_rc_conf.set(
+      module + '_version_path',
+      join_paths(module_path, perl_version),
+    )
+    yath_rc_conf.set(
+      module + '_arch_path',
+      join_paths(module_path, perl_version, perl_archname),
+    )
   endforeach
   configure_file(
     output : '.yath.rc',

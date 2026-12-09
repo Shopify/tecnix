@@ -502,12 +502,10 @@ void LocalStore::addGitSourceFromNar(const StorePath & path, Source & nar, std::
             // the blob of its target, so the ID check alone would take one.
             auto type = std::filesystem::symlink_status(tmp).type();
             if (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::directory)
-                throw Error(
-                    "the NAR of '%s' from '%s' is not a regular file or directory", printStorePath(path), from);
+                throw Error("the NAR of '%s' from '%s' is not a regular file or directory", printStorePath(path), from);
             auto made = gitObjectIdOf(tmp, source.oid.algo);
             if (made != source.oid)
-                throw Error(
-                    "the NAR of '%s' from '%s' is Git object '%s'", printStorePath(path), from, made.gitRev());
+                throw Error("the NAR of '%s' from '%s' is Git object '%s'", printStorePath(path), from, made.gitRev());
             std::filesystem::rename(tmp, realPath);
         } catch (...) {
             try {
@@ -807,8 +805,9 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     // object for an untrusted client. A filtered tree is rebuilt, not fetched,
     // and its base comes through here.
     if (gitSourceFetchesRestricted && gitSourceMaterializerFetches
-        && !(source.origin == GitObjectSource::Origin::Filtered && source.filterBase
-             && *source.filterBase != source.oid))
+        && !(
+            source.origin == GitObjectSource::Origin::Filtered && source.filterBase
+            && *source.filterBase != source.oid))
         throw Error(
             "cannot make Git object '%s' here: the Git source materializer fetches with this daemon's identity, for trusted users only",
             source.oid.gitRev());
