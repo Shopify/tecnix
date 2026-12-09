@@ -38,7 +38,7 @@ printf 'readme\n' > "$repo/source/README.md"
 # Attributes git archive would apply: the files must keep the blobs' bytes.
 printf 'ignored export-ignore\nsubst export-subst\n*.txt text eol=crlf\n' > "$repo/source/.gitattributes"
 printf 'kept\n' > "$repo/source/ignored"
-printf '$Format:%%H$\n' > "$repo/source/subst"
+printf "\$Format:%%H\$\n" > "$repo/source/subst"
 commit fixture
 treeOid=$(git -C "$repo" rev-parse HEAD:source)
 server="$TEST_ROOT/fetch-server.git"
@@ -111,6 +111,9 @@ filter_source() {
 }
 cached() { git --git-dir="$gitCache" cat-file -e "$1" 2> /dev/null; }
 valid() { nix-store --check-validity "$1" 2> /dev/null; }
+# Negative checks as plain commands, which fail under errexit (a bare `! cmd` never does).
+invalid() { if valid "$1"; then return 1; fi; }
+uncached() { if cached "$1"; then return 1; fi; }
 # Each entry's type, mode and time: the same for every materialization.
 metadata() { (cd "$1" && find . -printf '%p %y %m %T@\n' | sort); }
 
@@ -119,7 +122,7 @@ metadata() { (cd "$1" && find . -printf '%p %y %m %T@\n' | sort); }
 tree=$(import_source)
 [[ $tree == "$gitDir/$treeOid" ]]
 cached "$treeOid"
-[[ -e $tree/ignored && $(cat "$tree/subst") == '$Format:%H$' ]]
+[[ -e $tree/ignored && $(cat "$tree/subst") == "\$Format:%H\$" ]]
 cmp "$tree/a.txt" <(git -C "$repo" cat-file blob "HEAD:source/a.txt")
 [[ -x $tree/run.sh && ! -x $tree/a.txt && -L $tree/link && $(readlink "$tree/link") == a.txt ]]
 # Dated 1 as in the store, not when git archive ran.
@@ -132,7 +135,7 @@ nix-store --verify --check-contents
 filteredOid=$(git -C "$repo" ls-tree HEAD:source | grep -v -P '\t(ignored|README\.md)$' | git -C "$repo" mktree)
 filtered=$(filter_source)
 [[ $filtered == "$gitDir/$filteredOid" ]]
-! cached "$filteredOid"
+uncached "$filteredOid"
 [[ ! -e $filtered/ignored && ! -e $filtered/README.md && -e $filtered/sub/b.txt && -x $filtered/run.sh ]]
 [[ -z $(find "$filtered" -newermt @1) ]]
 grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
@@ -143,7 +146,8 @@ nix-store --verify --check-contents
 nix copy --to "file://$binaryCache" "$filtered"
 [[ -e $binaryCache/$filteredOid.gitsource && ! -e $binaryCache/$filteredOid.narinfo ]]
 nix-store --delete "$filtered" "$tree"
-! valid "$filtered" && ! valid "$tree"
+invalid "$filtered"
+invalid "$tree"
 nix-store --realise "$gitDir/$filteredOid"
 valid "$gitDir/$filteredOid" && [[ ! -e $gitDir/$filteredOid/ignored ]]
 [[ -z $(find "$gitDir/$filteredOid" -newermt @1) ]]
@@ -160,7 +164,8 @@ valid "$gitDir/$treeOid" && cached "$treeOid"
 fakeOid=$(printf '%s' "$filteredOid" | tr 0-9a-f 1-9a-f0)
 sed "s/$filteredOid/$fakeOid/g" "$binaryCache/$filteredOid.gitsource" > "$binaryCache/$fakeOid.gitsource"
 expectStderr 1 nix-store --realise "$gitDir/$fakeOid" | grepQuiet "Git source recipe for '$gitDir/$fakeOid' is wrong: filtering '$treeOid' gives '$filteredOid'"
-! valid "$gitDir/$fakeOid" && [[ ! -e $gitDir/$fakeOid ]]
+invalid "$gitDir/$fakeOid"
+[[ ! -e $gitDir/$fakeOid ]]
 
 # 6. An object no server has is not available.
 missingOid=1111111111111111111111111111111111111111
@@ -173,7 +178,7 @@ printf 'new\n' > "$repo/source/new.txt"
 commit unpushed
 unpushedOid=$(git -C "$repo" rev-parse HEAD:source)
 expectStderr 1 import_source | grepQuiet "cannot fetch Git object $unpushedOid"
-! valid "$gitDir/$unpushedOid"
+invalid "$gitDir/$unpushedOid"
 echo "$repo/.git/objects" > "$gitCache/objects/info/alternates"
 [[ $(import_source) == "$gitDir/$unpushedOid" ]]
 echo changed > "$repo/source/a.txt"
@@ -224,7 +229,7 @@ nix-store --verify --check-contents
 # kept here. A rebuild that fails keeps the record and that recipe. No server
 # has the tree: the checkout, where mktree wrote it, is no alternate here.
 mv "$gitCache/objects/info/alternates" "$TEST_ROOT/alternates"
-! cached "$filteredOid"
+uncached "$filteredOid"
 nix-store --realise "$gitDir/$filteredOid"
 grep -qxF "GitBase: $treeOid" "$NIX_STATE_DIR/git-source-recipes/$filteredOid"
 mv "$binaryCache/$filteredOid.gitsource" "$TEST_ROOT/published.gitsource"
@@ -251,7 +256,9 @@ mv "$TEST_ROOT/alternates" "$gitCache/objects/info/alternates"
 {
     printf '#!%s\n' "$(type -P bash)"
     printf 'export PATH=%q\n' "$PATH"
-    printf 'mkdir "$2"; echo wrong > "$2/file"\n'
+    cat <<'SCRIPT'
+mkdir "$2"; echo wrong > "$2/file"
+SCRIPT
 } > "$TEST_ROOT/bad-materialize"
 chmod +x "$TEST_ROOT/bad-materialize"
 sed -i "s|^git-source-materializer = .*|git-source-materializer = $TEST_ROOT/bad-materialize|" "$NIX_CONF_DIR/nix.conf"
@@ -259,8 +266,10 @@ killDaemon
 startDaemon
 nix-store --delete "$gitDir/$treeOid"
 expectStderr 1 nix-store --realise "$gitDir/$treeOid" | grepQuiet "is not available"
-! valid "$gitDir/$treeOid" && [[ ! -e $gitDir/$treeOid ]]
+invalid "$gitDir/$treeOid"
+[[ ! -e $gitDir/$treeOid ]]
 # An import asks the materializer only for a path not recorded yet.
 nix-store --delete "$gitDir/$unpushedOid"
 expectStderr 1 import_source | grepQuiet "the Git source materializer made Git object"
-! valid "$gitDir/$unpushedOid" && [[ ! -e $gitDir/$unpushedOid ]]
+invalid "$gitDir/$unpushedOid"
+[[ ! -e $gitDir/$unpushedOid ]]

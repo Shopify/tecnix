@@ -81,6 +81,8 @@ eval_expr() {
         --expr "$1" | jq -r .
 }
 valid() { nix-store --check-validity "$1" 2> /dev/null; }
+# A negative check as a plain command, which fails under errexit (a bare `! cmd` never does).
+invalid() { if valid "$1"; then return 1; fi; }
 datedAsInTheStore() { [[ -z $(find "$1" -newermt @1) ]]; }
 noLeftovers() { [[ -z $(find "$gitDir" -mindepth 1 -maxdepth 1 -name '.*') ]]; }
 # What a daemon killed while it unpacked or rebuilt an object leaves: the
@@ -146,7 +148,8 @@ cmp "$gitDir/$blobOid" "$repo/source/run.sh"
 
 # 3. GC deletes what local mode wrote, read-only directories included.
 nix-store --delete "$tree"
-! valid "$tree" && [[ ! -e $tree ]]
+invalid "$tree"
+[[ ! -e $tree ]]
 
 # 4. A filtered tree no cache serves: rebuilt from its recipe, with its base
 # fetched from the cache first. What a killed unpack of the base and a killed
@@ -180,14 +183,16 @@ cp "$binaryCache/git/$treeOid.nar" "$binaryCache/git/$wrongOid.nar"
 err=$(expectStderr 1 nix-store --realise "$gitDir/$wrongOid")
 grepQuiet "is Git object '$treeOid'" <<< "$err"
 grepQuiet "no substituter serves that object" <<< "$err"
-! valid "$gitDir/$wrongOid" && [[ ! -e $gitDir/$wrongOid ]]
+invalid "$gitDir/$wrongOid"
+[[ ! -e $gitDir/$wrongOid ]]
 noLeftovers
 
 # 7. Neither does a broken one.
 brokenOid=2222222222222222222222222222222222222222
 head -c 100 "$binaryCache/git/$treeOid.nar" > "$binaryCache/git/$brokenOid.nar"
 expectStderr 1 nix-store --realise "$gitDir/$brokenOid" | grepQuiet "is not available"
-! valid "$gitDir/$brokenOid" && [[ ! -e $gitDir/$brokenOid ]]
+invalid "$gitDir/$brokenOid"
+[[ ! -e $gitDir/$brokenOid ]]
 noLeftovers
 
 # 8. Nor does a symlink, though Git hashes one as the blob of its target: a
