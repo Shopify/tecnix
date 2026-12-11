@@ -180,6 +180,21 @@ expectStderr 1 nix-store --delete "$tree" | grepQuiet "referenced by path '$user
 nix-store -q --requisites "$user" | grepQuiet -xF "$tree"
 nix-store --delete "$user"
 
+# Store optimisation leaves Git source paths alone: they are the provider's,
+# and walking one would hard-link its files into .links.
+nix-store --optimise
+[[ $(stat -c %h "$tree/blob" 2>/dev/null || stat -f %l "$tree/blob") -eq 1 ]]
+
+# A permanent GC root to a Git source path keeps it alive like any store path:
+# an indirect root (a result link) and a direct one in the roots directory.
+nix-store --add-root "$TEST_ROOT/tree-result" --realise "$tree" > /dev/null
+nix-store -q --roots "$tree" | grepQuiet "$TEST_ROOT/tree-result"
+expectStderr 1 nix-store --delete "$tree" | grepQuiet "referenced by the GC root '$TEST_ROOT/tree-result'"
+rm "$TEST_ROOT/tree-result"
+ln -s "$tree" "$NIX_STATE_DIR/gcroots/git-source-tree"
+expectStderr 1 nix-store --delete "$tree" | grepQuiet "referenced by the GC root '$NIX_STATE_DIR/gcroots/git-source-tree'"
+rm "$NIX_STATE_DIR/gcroots/git-source-tree"
+
 nix-store --delete "$blob" "$tree"
 [[ ! -e "$blob" && ! -e "$tree" ]]
 grep -Fx "$blob" "$repo/.git/cleanups"
