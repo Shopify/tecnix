@@ -25,8 +25,13 @@ int main(int argc, char ** argv)
         for (auto entry = environ; *entry; entry++)
             variables++;
         // The environment is empty except for the optional daemon GIT_DIR.
-        if (variables != (std::getenv("GIT_DIR") ? 1u : 0u))
+        if (variables != (std::getenv("GIT_DIR") ? 1u : 0u)) {
+            // Name what is there (names only), for the caller's diagnostics.
+            for (auto entry = environ; *entry; entry++)
+                std::cerr << "unexpected environment variable: "
+                          << std::string(*entry).substr(0, std::string(*entry).find('=')) << "\n";
             return 87;
+        }
         if (mode == "cleanup-fail") {
             std::cerr << "cleanup-failed";
             return 44;

@@ -57,6 +57,8 @@ mkMesonExecutable (finalAttrs: {
         runCommand "${finalAttrs.pname}-run"
           {
             meta.broken = !stdenv.hostPlatform.emulatorAvailable buildPackages;
+            # The Tectonix checkout tests read dirty files with `git status`.
+            nativeBuildInputs = [ buildPackages.gitMinimal ];
           }
           (
             lib.optionalString stdenv.hostPlatform.isWindows ''
