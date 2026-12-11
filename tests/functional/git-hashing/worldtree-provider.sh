@@ -59,6 +59,17 @@ grepQuietInverse "no-such-cache" < <(nix-store --realise "$gitDir/$missingOid" 2
 nix-store --delete "$gitDir/$treeOid"
 nix-store --check-validity "$gitDir/$treeOid" 2> /dev/null && fail "record survived GC"
 [[ -d $worldtree/tecnix/objects/$treeOid ]]
+
+# An untrusted client cannot make the daemon record an object the provider
+# serves: knowing an object ID must not let it read what only this daemon can,
+# as AddGitSource refuses it too. A trusted client then records it.
+enableFeatures "daemon-trust-override"
+# remote-store=local: the same store, served by this untrusting daemon itself
+# rather than forwarded to the test daemon.
+untrusted="ssh-ng://localhost?remote-program=$(readlink -e ../nix-daemon-untrusting.sh)&remote-store=local"
+expectStderr 1 nix-store --store "$untrusted" --realise "$gitDir/$treeOid" \
+    | grepQuiet "the client is not trusted"
+nix-store --check-validity "$gitDir/$treeOid" 2> /dev/null && fail "recorded for an untrusted client"
 nix-store --realise "$gitDir/$treeOid" > /dev/null
 nix-store --check-validity "$gitDir/$treeOid"
 

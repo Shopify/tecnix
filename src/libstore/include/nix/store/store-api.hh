@@ -582,12 +582,15 @@ public:
     }
 
     /**
-     * Called by the daemon for a connection whose client is not trusted. A
-     * Git source materializer that fetches does so with the daemon's
-     * identity, so it then makes no object for this store: such a client gets
-     * the Git sources already here, or a binary cache's.
+     * Called by the daemon for a connection whose client is not trusted. A Git
+     * source provider serves what this daemon can read (a Worldtree workspace's
+     * objects, or what a fetching materializer reaches with the daemon's
+     * identity), and knowing an object ID must not let such a client read it,
+     * as `AddGitSource` refuses it too. So no provider makes a new Git source
+     * path valid for this store: the client gets the Git sources already here,
+     * or a binary cache's.
      */
-    virtual void restrictGitSourceFetches() {}
+    virtual void restrictGitSourceProviders() {}
 
     /**
      * Query substitute info (i.e. references, derivers and download

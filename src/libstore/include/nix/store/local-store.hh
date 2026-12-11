@@ -198,10 +198,10 @@ private:
     /** `git-source-worldtree`: the Worldtree mount `/nix/git` links into, if any. */
     const std::string gitSourceWorldtree;
     /**
-     * Set by `restrictGitSourceFetches()`: the client is not trusted, so the
-     * fetching materializer makes no object for it.
+     * Set by `restrictGitSourceProviders()`: the client is not trusted, so no
+     * Git source provider makes a new Git source path valid for it.
      */
-    std::atomic<bool> gitSourceFetchesRestricted{false};
+    std::atomic<bool> gitSourceProvidersRestricted{false};
     /** `git-source-materializer-fetches`: the materializer makes any committed object. */
     const bool gitSourceMaterializerFetches;
     /**
@@ -323,7 +323,7 @@ public:
 
     bool provideGitSource(const StorePath & path, RepairFlag repair = NoRepair) override;
 
-    void restrictGitSourceFetches() override;
+    void restrictGitSourceProviders() override;
 
     std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
     StorePath

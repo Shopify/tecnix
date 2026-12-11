@@ -1091,9 +1091,10 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
         throw Error("the Nix client version is too old");
 
     // A recursive connection's store allows only its build's paths. Any other
-    // untrusted client must not make the daemon fetch what its identity can read.
+    // untrusted client must not make the daemon record what only its Git
+    // source provider can read.
     if (!trusted && !recursive)
-        store->restrictGitSourceFetches();
+        store->restrictGitSourceProviders();
 
     conn.to = std::move(to);
     conn.from = std::move(from);

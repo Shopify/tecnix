@@ -194,7 +194,7 @@ echo "trusted-users =" >> "$NIX_CONF_DIR/nix.conf"
 killDaemon
 startDaemon
 err=$(expectStderr 1 nix-store --realise "$gitDir/$treeOid")
-grepQuiet "for trusted users only" <<< "$err"
+grepQuiet "the client is not trusted" <<< "$err"
 valid "$gitDir/$treeOid" && fail "an untrusted client made the materializer fetch"
 [[ ! -e $gitDir/$treeOid ]]
 nix-store --realise "$gitDir/$unpushedOid" # Recorded already.

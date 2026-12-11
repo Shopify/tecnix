@@ -50,18 +50,18 @@ bool LocalStore::provideGitSource(const StorePath & path, RepairFlag repair)
 {
     if (!path.isGit() || !hasGitSourceProvider())
         return false;
+    if (gitSourceProvidersRestricted) {
+        warn(
+            "not asking the Git source provider for '%s': the client is not trusted, and only trusted users can make this daemon record Git source paths",
+            printStorePath(path));
+        return false;
+    }
     auto hex = path.hashPart();
     auto oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
     if (!gitSourceExternal) {
         // A fetching materializer: asking is the import. An object it cannot
         // make (not committed anywhere it fetches from) is not available here.
         // A filtered tree is rebuilt from the recipe this store keeps.
-        if (gitSourceFetchesRestricted) {
-            warn(
-                "not asking the Git source materializer for '%s': it fetches with this daemon's identity, for trusted users only",
-                printStorePath(path));
-            return false;
-        }
         try {
             addGitSourceCopy(path, queryGitSourceRecipe(path), repair);
             return true;
@@ -91,9 +91,9 @@ bool LocalStore::provideGitSource(const StorePath & path, RepairFlag repair)
     return true;
 }
 
-void LocalStore::restrictGitSourceFetches()
+void LocalStore::restrictGitSourceProviders()
 {
-    gitSourceFetchesRestricted = true;
+    gitSourceProvidersRestricted = true;
 }
 
 void LocalStore::linkGitSourceDirToWorldtree()
@@ -804,7 +804,7 @@ StorePath LocalStore::addGitSource(std::string_view name, const GitObjectSource 
     // A fetching materializer reads with the daemon's identity: it makes no new
     // object for an untrusted client. A filtered tree is rebuilt, not fetched,
     // and its base comes through here.
-    if (gitSourceFetchesRestricted && gitSourceMaterializerFetches
+    if (gitSourceProvidersRestricted && gitSourceMaterializerFetches
         && !(
             source.origin == GitObjectSource::Origin::Filtered && source.filterBase
             && *source.filterBase != source.oid))

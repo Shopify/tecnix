@@ -59,7 +59,8 @@ struct GitSourceMaterializerSettings : Config
           provided externally, e.g. a lazy Worldtree mount of every Git object by
           ID. Imports then call no materializer: a source is recorded when
           `/nix/git/<oid>` already exists, and GC only drops the record, never
-          deleting or unmounting anything. The helpers are not required.
+          deleting or unmounting anything. Only a trusted client can have such
+          a path recorded. The helpers are not required.
           Client overrides, including those of trusted clients, are ignored.
         )"};
 
@@ -75,8 +76,10 @@ struct GitSourceMaterializerSettings : Config
 
           Git source paths are never fetched from substituters. A missing
           `/nix/git/<oid>` is looked up in Worldtree, which fetches that one
-          object on demand, and is recorded if it exists. Client overrides,
-          including those of trusted clients, are ignored.
+          object on demand, and is recorded if it exists, for a trusted client
+          only: knowing an object ID does not let an untrusted client read what
+          Worldtree serves this daemon. Client overrides, including those of
+          trusted clients, are ignored.
         )"};
 
     Setting<std::string> worldtreeSocket{
