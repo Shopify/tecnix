@@ -330,6 +330,8 @@ constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails
             setting as well; without it, imports stay ordinary store paths.
 
             Implies [`git-hashing`](#xp-feature-git-hashing).
+
+            Linux only for now: on macOS, enabling this feature is an error.
         )",
         .trackingUrl = "",
     },

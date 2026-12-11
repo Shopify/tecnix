@@ -4,6 +4,12 @@ source common.sh
 requireGit
 # The extension does not exist in upstream/older compatibility-test daemons.
 [[ -z ${NIX_DAEMON_PACKAGE:-} ]] || skipTest "requires the patched Tecnix daemon"
+if [[ $(uname) == Darwin ]]; then
+    # Git source paths are Linux-only for now: the feature is refused.
+    expectStderr 1 nix --extra-experimental-features git-source-imports eval --expr 1 \
+        | grepQuiet "not supported on macOS"
+    skipTest "Git source paths are Linux-only for now"
+fi
 
 repo="$TEST_ROOT/git-source-repo"
 git init "$repo"

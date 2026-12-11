@@ -10,6 +10,7 @@ source common.sh
 requireGit
 # The feature does not exist in upstream/older compatibility-test daemons.
 [[ -z ${NIX_DAEMON_PACKAGE:-} ]] || skipTest "requires the patched Tecnix daemon"
+[[ $(uname) != Darwin ]] || skipTest "Git source paths are Linux-only for now"
 
 repo="$TEST_ROOT/consume-repo"
 git init "$repo"

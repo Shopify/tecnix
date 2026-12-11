@@ -330,13 +330,6 @@ std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter
 {
     if (state.settings.tectonixWorldtreeSocket.get().empty())
         return {};
-#ifdef __APPLE__
-    // Disabled on macOS for now: workstation workspaces share one object store
-    // whose loose sweep deletes unreachable objects after ten minutes, and
-    // uploaded objects have no retention roots yet. Dirty and filtered sources
-    // are imported ordinarily there.
-    return {};
-#endif
     // Connect on the first upload only: evaluations that never write (e.g.
     // historical --ref ones) must never touch the socket.
     auto data = accessorData(state);

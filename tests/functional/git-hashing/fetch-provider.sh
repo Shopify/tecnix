@@ -12,6 +12,7 @@
 source common.sh
 requireGit
 [[ -z ${NIX_DAEMON_PACKAGE:-} ]] || skipTest "requires the patched Tecnix daemon"
+[[ $(uname) != Darwin ]] || skipTest "Git source paths are Linux-only for now"
 
 helpers=$(readlink -f "$_NIX_TEST_SOURCE_DIR/../../misc/git-source")
 [[ -x $helpers/git-source-fetch-materialize && -x $helpers/git-source-fetch-cleanup ]]

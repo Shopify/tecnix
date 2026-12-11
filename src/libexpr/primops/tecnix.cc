@@ -103,39 +103,40 @@ static void prim_tecnixSource(EvalState & state, const PosIdx pos, Value ** args
         return;
     }
 
+    // In Git-source mode the filtered tree is the import: failing to compute or
+    // store it is an error, never an ordinary import, which would make the same
+    // source a different derivation on another machine.
+    bool gitSource = isGitSourcePath(state.fetchSettings, base);
     std::optional<tecnix::FilteredTree> filtered;
     try {
         filtered = tecnix::computeFilteredTree(*repo, *rel, ignore);
     } catch (Error & e) {
-        // E.g. a dirty path: no Git identity yet, so an ordinary import.
+        if (gitSource)
+            throw;
+        // Otherwise the tree only names the filtered view.
         debug("builtins.tecnixSource: no filtered Git tree for '%s': %s", base, e.msg());
     }
 
     std::optional<std::filesystem::path> gitLocation;
-    if (filtered && isGitSourcePath(state.fetchSettings, base)) {
-        bool servable = !filtered->changed;
-        if (!servable) {
+    if (filtered && gitSource) {
+        if (filtered->changed) {
             if (auto upload = getWorldtreeObjectWriter(state)) {
                 // Worldtree workspace: store the rewritten trees where its object
                 // index (`/nix/git`) serves them.
                 for (auto & [oid, body] : filtered->newTrees)
                     if (upload(true, body) != oid)
                         throw Error("filtered tree object for '%s' hashes differently in Worldtree", base);
-                servable = true;
+            } else {
+                // Plain checkout: write the rewritten trees into the repository
+                // (like `git add`: no ref or index change) for the materializer.
+                auto gitRepo = getWorldRepo(state);
+                for (auto & [oid, body] : filtered->newTrees)
+                    if (gitRepo->writeTree(body) != oid)
+                        throw Error("filtered tree object for '%s' hashes differently in the repository", base);
+                gitRepo->flush();
             }
         }
-        if (!servable && state.settings.tectonixWorldtreeSocket.get().empty()) {
-            // Plain checkout: write the rewritten trees into the repository
-            // (like `git add`: no ref or index change) for the materializer.
-            auto gitRepo = getWorldRepo(state);
-            for (auto & [oid, body] : filtered->newTrees)
-                if (gitRepo->writeTree(body) != oid)
-                    throw Error("filtered tree object for '%s' hashes differently in the repository", base);
-            gitRepo->flush();
-            servable = true;
-        }
-        if (servable)
-            gitLocation = repo->getSourceLocation(*rel);
+        gitLocation = repo->getSourceLocation(*rel);
     }
 
     auto view = tecnix::makeGitIgnoreFilterAccessor(

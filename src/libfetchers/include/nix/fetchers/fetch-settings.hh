@@ -91,7 +91,10 @@ struct Settings : public Config
           the store hold and substitute Git source paths others produced, while
           evaluation imports paths ordinarily. Dirty sources are
           snapshotted into Git objects of their current bytes where the Git source
-          provider can serve them, and imported ordinarily otherwise. Filtered imports (`builtins.path` with
+          provider can serve them: the repository, or the Worldtree workspace.
+          Failing to write them there is an error, never an ordinary import, which
+          would make the same source a different derivation on another machine.
+          Filtered imports (`builtins.path` with
           `filter`, `builtins.filterSource`), `sha256`, `recursive = false` and
           NAR-hash requests are ordinary store paths.
 

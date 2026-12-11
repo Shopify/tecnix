@@ -343,8 +343,9 @@ struct TecnixSourceAccessor : SourceAccessor
     std::function<GitObjectSource(const CanonPath &)> resolveGitObject;
     /**
      * Writes snapshot objects (dirty bytes as blobs, rebuilt trees) where the
-     * Git source provider can serve them; empty if it cannot (then dirty
-     * paths have no Git identity and are imported ordinarily).
+     * Git source provider can serve them. Set in Git-source mode, where a
+     * failed write is an error, never an ordinary import; empty otherwise,
+     * where dirty paths have no Git identity.
      */
     std::function<void(bool isTree, const Hash & oid, std::string_view body)> writeGitObject;
     std::function<void()> flushGitObjects;
@@ -355,10 +356,6 @@ struct TecnixSourceAccessor : SourceAccessor
     std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
     {
         if (!location)
-            return std::nullopt;
-        // A dirty path without a snapshot writer has no Git identity: report
-        // no location so it is imported as an ordinary store path.
-        if (!writeGitObject && dirtyAffects(path))
             return std::nullopt;
         return path.isRoot() ? *location : *location / std::string(path.rel());
     }
