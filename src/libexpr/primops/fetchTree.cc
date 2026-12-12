@@ -1,4 +1,5 @@
 #include "nix/fetchers/attrs.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/primops.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"

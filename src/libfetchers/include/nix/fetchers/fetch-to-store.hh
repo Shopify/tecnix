@@ -103,6 +103,12 @@ bool fetchToStoreStatsEnabled();
 /**
  * Copy the `path` to the Nix store.
  */
+/**
+ * Whether `git-source-imports` applies to `path`: its location is inside one
+ * of `git-source-roots`.
+ */
+bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & path);
+
 StorePath fetchToStore(
     const fetchers::Settings & settings,
     Store & store,
@@ -111,7 +117,8 @@ StorePath fetchToStore(
     std::string_view name = "source",
     ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive,
     PathFilter * filter = nullptr,
-    RepairFlag repair = NoRepair);
+    RepairFlag repair = NoRepair,
+    bool allowGitSource = true);
 
 std::pair<StorePath, Hash> fetchToStore2(
     const fetchers::Settings & settings,
@@ -121,7 +128,8 @@ std::pair<StorePath, Hash> fetchToStore2(
     std::string_view name = "source",
     ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive,
     PathFilter * filter = nullptr,
-    RepairFlag repair = NoRepair);
+    RepairFlag repair = NoRepair,
+    bool allowGitSource = true);
 
 fetchers::Cache::Key
 makeSourcePathToHashCacheKey(std::string_view fingerprint, ContentAddressMethod method, const CanonPath & path);

@@ -1,4 +1,5 @@
 #include "nix/store/derivations.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval.hh"
@@ -2930,6 +2931,21 @@ static void addPath(
     const NixStringContext & context)
 {
     try {
+        // Only a plain recursive import is a Git object. A filter, an expected
+        // hash or flat ingestion asks for Nix semantics: those are ordinary
+        // store paths, inside `git-source-roots` too.
+        bool plainImport = !filterFun && !expectedHash && method == ContentAddressMethod::Raw::NixArchive;
+        if (plainImport && isGitSourcePath(state.fetchSettings, path.resolveSymlinks(SymlinkResolution::Ancestors))) {
+            auto dstPath = fetchToStore(
+                state.fetchSettings,
+                *state.store,
+                path.resolveSymlinks(SymlinkResolution::Ancestors),
+                state.settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
+                name);
+            state.allowAndSetStorePathString(dstPath, v);
+            return;
+        }
+
         StorePathSet refs;
 
         if (path.accessor == state.rootFS && state.store->isInStore(path.path.abs()) && !context.empty()) {
@@ -2980,7 +2996,8 @@ static void addPath(
                                               name,
                                               method,
                                               filter.get(),
-                                              state.repair)
+                                              state.repair,
+                                              /* allowGitSource = */ plainImport)
                                         : state.store->addToStore(
                                               name,
                                               path3,

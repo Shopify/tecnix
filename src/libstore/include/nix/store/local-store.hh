@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/store/sqlite.hh"
+#include "nix/store/git-source-materializer.hh"
 
 #include "nix/store/pathlocks.hh"
 #include "nix/store/store-api.hh"
@@ -191,6 +192,29 @@ private:
      */
     AutoCloseFD globalLock;
 
+    const std::optional<GitSourceMaterializer> gitSourceMaterializer;
+    /** `git-source-dir-external`, snapshotted when the store is opened. */
+    const bool gitSourceExternal;
+    /** `git-source-worldtree`: the Worldtree mount `/nix/git` links into, if any. */
+    const std::string gitSourceWorldtree;
+    /**
+     * Set by `restrictGitSourceProviders()`: the client is not trusted, so no
+     * Git source provider makes a new Git source path valid for it.
+     */
+    std::atomic<bool> gitSourceProvidersRestricted{false};
+    /** `git-source-materializer-fetches`: the materializer makes any committed object. */
+    const bool gitSourceMaterializerFetches;
+    /**
+     * Local mode: the `git-source-imports` feature with no provider setting.
+     * `/nix/git` is a plain directory of the daemon's, holding only objects
+     * fetched from binary caches (verified) or rebuilt from recipes. It
+     * imports nothing by object ID alone.
+     */
+    const bool gitSourceLocal;
+
+    /** Point the real Git source directory at `<gitSourceWorldtree>/tecnix/objects`. */
+    void linkGitSourceDirToWorldtree();
+
     struct State
     {
         /**
@@ -239,6 +263,15 @@ public:
     const std::filesystem::path schemaPath;
     const std::filesystem::path tempRootsDir;
     const std::filesystem::path fnTempRoots;
+    const std::filesystem::path gitSourceStateDir;
+
+    /** How a Git source path was made (`GitSourceRecipe`), beside its lifecycle marker. */
+    std::filesystem::path gitSourceRecipeFile(const StorePath & path) const;
+    /** Worldtree provider mode with a control socket for storing reproduced trees. */
+    bool canReproduceGitSources() const;
+
+    /** Lock files for Git source paths; the Git source directory may be read-only. */
+    std::filesystem::path gitSourceLock(const StorePath & path) const;
 
 private:
 
@@ -284,6 +317,23 @@ public:
     bool pathInfoIsUntrusted(const ValidPathInfo &) override;
     bool realisationIsUntrusted(const Realisation &) override;
 
+    bool supportsGitSourceImports() const override;
+
+    bool hasGitSourceProvider() const override;
+
+    bool provideGitSource(const StorePath & path, RepairFlag repair = NoRepair) override;
+
+    void restrictGitSourceProviders() override;
+
+    std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
+    StorePath
+    addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair) override;
+
+    bool acceptsGitSourceNars() const override;
+
+    void addGitSourceFromNar(
+        const StorePath & path, Source & nar, std::string_view from, RepairFlag repair = NoRepair) override;
+
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
     void
@@ -315,6 +365,47 @@ private:
      * `addToStore()` and `addMultipleToStore()`.
      */
     void doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair);
+
+    // Lifecycle markers are not source identity metadata. They outlive validity
+    // and crashes so no failed/mounted helper output reaches native deletion.
+    std::filesystem::path gitSourceMarker(const StorePath & path) const;
+    bool hasGitSourceMarker(const StorePath & path) const;
+    void markGitSource(const StorePath & path);
+    void prepareGitSourceDeletion(const StorePath & path);
+    void cleanupGitSource(const StorePath & path); // Caller holds the output lock.
+    /** Compute a filtered tree from its recipe, verify it, store it in Worldtree. Caller holds the lock. */
+    void reproduceGitSource(const GitObjectSource & source);
+    /**
+     * Make `source` at `destination` with the materializer: with
+     * `git-source-materializer-fetches`, a filtered tree is rebuilt from its
+     * base (`rebuildFilteredGitSource`), and anything else is verified by its
+     * Git ID. Caller holds the lock and the marker.
+     */
+    void materializeGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /** Whether this store rebuilds `source` from its base: a filtered tree, where Nix writes the bytes. */
+    bool rebuildsGitSource(const GitObjectSource & source) const;
+    /** Rebuild a filtered tree at `destination` from its base and filter, verified. */
+    void rebuildFilteredGitSource(const GitObjectSource & source, const std::filesystem::path & destination);
+    /**
+     * Rebuild a filtered tree from its base and filter in its staging
+     * directory, check its Git ID, and return that directory. Caller holds the lock.
+     */
+    std::filesystem::path stageFilteredGitSource(const GitObjectSource & source);
+    /** Move a staged copy to `destination`, then make it read-only there. */
+    void moveGitSourceIntoPlace(const std::filesystem::path & staged, const std::filesystem::path & destination);
+    /** Remove a Git source path's bytes: the materializer's cleanup, or (local mode) Nix's own. */
+    void removeGitSourceBytes(const std::filesystem::path & realPath);
+    /**
+     * Where Nix unpacks (`use` "fetch") or rebuilds ("rebuild") `path`
+     * beside its destination before it moves it into place. One name for each
+     * object: the caller holds the object's lock, so it is the caller's, and
+     * the next holder removes what a killed process left.
+     */
+    std::filesystem::path gitSourceStaging(const StorePath & path, std::string_view use);
+    /** Remove what an unpack or a rebuild of `path` left before its rename. Caller holds the lock. */
+    void removeGitSourceStaging(const StorePath & path);
+    /** Record how `path` was made; a filtered recipe supersedes a snapshot. Caller holds the lock. */
+    void recordGitSourceRecipe(const StorePath & path, const GitSourceRecipe & recipe);
 
     /**
      * The path of the marker file (`<realPath>.unpacked`) used to record

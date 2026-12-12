@@ -95,9 +95,20 @@ struct CmdVerify : StorePathsCommand
                 // can't enumerate names efficiently).
                 Activity act2(*logger, lvlInfo, actUnknown, fmt("checking '%s'", store->printStorePath(info->path)));
 
-                if (!noContents) {
+                if (!noContents && info->path.isGit()) {
+                    // Its Git object ID is its content hash.
+                    auto current = store->computeGitSourceHash(info->path);
+                    if (current != info->requireGitSourceHash()) {
+                        corrupted++;
+                        act2.result(resCorruptedPath, store->printStorePath(info->path));
+                        printError(
+                            "Git source path '%s' was modified! it holds Git object '%s'",
+                            store->printStorePath(info->path),
+                            current.gitRev());
+                    }
+                } else if (!noContents) {
 
-                    auto hashSink = HashSink(info->narHash.algo);
+                    auto hashSink = HashSink(info->requireNarHash().algo);
 
                     store->narFromPath(info->path, hashSink);
 
@@ -109,7 +120,7 @@ struct CmdVerify : StorePathsCommand
                         printError(
                             "path '%s' was modified! expected hash '%s', got '%s'",
                             store->printStorePath(info->path),
-                            info->narHash.to_string(HashFormat::Nix32, true),
+                            info->requireNarHash().to_string(HashFormat::Nix32, true),
                             hash.hash.to_string(HashFormat::Nix32, true));
                     }
                 }

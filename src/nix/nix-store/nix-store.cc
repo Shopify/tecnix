@@ -459,10 +459,15 @@ static void opQuery(Strings opFlags, Strings opArgs)
             for (auto & j : maybeUseOutputs(store->followLinksToStorePath(i), useOutput, forceRealise)) {
                 auto info = store->queryPathInfo(j);
                 if (query == qHash) {
-                    assert(info->narHash.algo == HashAlgorithm::SHA256);
-                    cout << fmt("%s\n", info->narHash.to_string(HashFormat::Nix32, true));
-                } else if (query == qSize)
-                    cout << fmt("%d\n", info->narSize);
+                    if (!info->narHash)
+                        throw Error(
+                            "'%s' is a Git source path: it has no NAR hash; its Git object ID is its name",
+                            store->printStorePath(j));
+                    assert(info->narHash->algo == HashAlgorithm::SHA256);
+                    cout << fmt("%s\n", info->narHash->to_string(HashFormat::Nix32, true));
+                } else if (query == qSize) {
+                    cout << fmt("%d\n", info->narSize); // 0 for a Git source path
+                }
             }
         }
         break;
@@ -745,7 +750,12 @@ static void opDump(Strings opFlags, Strings opArgs)
         throw UsageError("only one argument allowed");
 
     FdSink sink(getStandardOutput());
-    std::string path = *opArgs.begin();
+    std::filesystem::path path = *opArgs.begin();
+    // A Git source path's directory may be a link to its provider's mount,
+    // which dumping refuses in an ancestor: resolve the ancestors. (No store
+    // is open here.)
+    if (StorePath::isGitBaseName(path.filename().string()) && path.has_parent_path())
+        path = std::filesystem::canonical(path.parent_path()) / path.filename();
     dumpPath(path, sink);
     sink.flush();
 }
@@ -838,14 +848,26 @@ static void opVerifyPath(Strings opFlags, Strings opArgs)
         auto path = store->followLinksToStorePath(i);
         printMsg(lvlTalkative, "checking path '%s'...", store->printStorePath(path));
         auto info = store->queryPathInfo(path);
-        HashSink sink(info->narHash.algo);
+        if (path.isGit()) {
+            // Its Git object ID is its content hash.
+            auto current = store->computeGitSourceHash(path);
+            if (current != info->requireGitSourceHash()) {
+                printError(
+                    "Git source path '%s' was modified! it holds Git object '%s'",
+                    store->printStorePath(path),
+                    current.gitRev());
+                status = 1;
+            }
+            continue;
+        }
+        HashSink sink(info->requireNarHash().algo);
         store->narFromPath(path, sink);
         auto current = sink.finish();
         if (current.hash != info->narHash) {
             printError(
                 "path '%s' was modified! expected hash '%s', got '%s'",
                 store->printStorePath(path),
-                info->narHash.to_string(HashFormat::Nix32, true),
+                info->requireNarHash().to_string(HashFormat::Nix32, true),
                 current.hash.to_string(HashFormat::Nix32, true));
             status = 1;
         }
@@ -970,6 +992,7 @@ static void opServe(Strings opFlags, Strings opArgs)
             for (auto & i : paths) {
                 try {
                     auto info = store->queryPathInfo(i);
+                    info->requireNarHash();
                     out << store->printStorePath(info->path);
                     ServeProto::write(*store, wconn, static_cast<const UnkeyedValidPathInfo &>(*info));
                 } catch (InvalidPath &) {

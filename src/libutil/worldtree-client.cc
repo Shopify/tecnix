@@ -550,6 +550,38 @@ std::vector<ZoneDirty> Client::dirtyZoneEntries(uint64_t ws)
     return out;
 }
 
+Oid Client::uploadObject(const std::string & method, uint64_t ws, std::string_view content)
+{
+    std::string req;
+    putVarintField(req, 1, ws);
+    putLenFieldAlways(req, 2, content);
+    std::string resp = call(method, req);
+    Reader r(resp);
+    std::optional<Oid> oid;
+    while (!r.atEnd()) {
+        uint64_t tag = r.varint();
+        uint32_t field = static_cast<uint32_t>(tag >> 3);
+        uint32_t wire = static_cast<uint32_t>(tag & 0x7);
+        if (field == 1 && wire == WIRE_LEN)
+            oid = toOid(r.bytes());
+        else
+            r.skip(wire);
+    }
+    if (!oid)
+        throw ProtocolError(method + ": response carries no object id");
+    return *oid;
+}
+
+Oid Client::uploadBlob(uint64_t ws, std::string_view bytes)
+{
+    return uploadObject("scoped.upload_blob", ws, bytes);
+}
+
+Oid Client::uploadTree(uint64_t ws, std::string_view payload)
+{
+    return uploadObject("scoped.upload_tree", ws, payload);
+}
+
 std::vector<ZoneSha> Client::zoneTreeShas(uint64_t ws, const std::vector<std::string> & zones)
 {
     std::string req;

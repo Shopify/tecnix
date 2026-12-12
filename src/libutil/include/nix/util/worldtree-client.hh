@@ -137,6 +137,13 @@ public:
     /// zone yields its committed oid, a dirty zone the synthesized frontier oid.
     std::vector<ZoneSha> zoneTreeShas(uint64_t ws, const std::vector<std::string> & zones);
 
+    /// `scoped.upload_blob` — persist a blob without changing index state; its id.
+    Oid uploadBlob(uint64_t ws, std::string_view bytes);
+
+    /// `scoped.upload_tree` — persist a canonical tree payload (no header) without
+    /// changing index state; its id. Served by the `tecnix/objects` index.
+    Oid uploadTree(uint64_t ws, std::string_view payload);
+
 private:
     Client(int fd, std::string socketPath);
 
@@ -168,6 +175,9 @@ private:
     /// read verbs: it sends the request again on a new connection after a
     /// [`ConnectionLost`].
     std::string call(const std::string & method, const std::string & payload);
+
+    /// `UploadBlobReq` / `UploadTreeReq { ws = 1, content = 2 }` -> `{ oid = 1 }`.
+    Oid uploadObject(const std::string & method, uint64_t ws, std::string_view content);
 
     void writeAll(const std::string & bytes);
 

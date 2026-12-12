@@ -28,6 +28,9 @@ const WorkerProto::Version WorkerProto::latest = {
             std::string{WorkerProto::featureVersionedAddToStoreMultiple},
             std::string{WorkerProto::featureAddTempRoots},
             std::string{WorkerProto::featureQueryPathInfos},
+            std::string{WorkerProto::featureGitSourceMetadata},
+            std::string{WorkerProto::featureGitSourceImport},
+            std::string{WorkerProto::featureGitSourceRecipe},
         },
 };
 
@@ -52,6 +55,83 @@ std::partial_ordering WorkerProto::Version::operator<=>(const WorkerProto::Versi
     if (numCmp >= 0 && otherSubsetEq)
         return std::partial_ordering::greater;
     return std::partial_ordering::unordered;
+}
+
+bool WorkerProto::supportsGitSourceMetadata(const Version & version)
+{
+    return version.number >= Version::Number{1, 38} && version.features.contains(featureGitSourceMetadata);
+}
+
+void WorkerProto::requireGitSourceImport(const Version & version)
+{
+    if (!supportsGitSourceMetadata(version) || !version.features.contains(featureGitSourceImport))
+        throw Unsupported("peer does not support Git source imports; refusing NAR/copy fallback");
+}
+
+bool WorkerProto::supportsGitSourceRecipes(const Version & version)
+{
+    return supportsGitSourceMetadata(version) && version.features.contains(featureGitSourceRecipe);
+}
+
+void WorkerProto::checkPathInfo(const Version & version, const UnkeyedValidPathInfo & info)
+{
+    if (info.narHash)
+        return;
+    if (!supportsGitSourceMetadata(version))
+        throw Unsupported(
+            "peer cannot represent Git-only source metadata: the answer involves a Git source path (`/nix/git/<oid>`); enable the 'git-source-imports' experimental feature on the client");
+    info.requireGitSourceHash();
+}
+
+WorkerProto::GitSourceRequest
+WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(const StoreDirConfig & store, ReadConn conn)
+{
+    requireGitSourceImport(conn.version);
+    auto name = readString(conn.from, 256);
+    checkName(name);
+    auto encoded = readString(conn.from, 80);
+    auto oid = Hash::parseAnyPrefixed(encoded);
+    if (encoded != oid.to_string(HashFormat::Base16, true))
+        throw Error("non-canonical Git source object ID");
+    auto repair = readInt(conn.from);
+    if (repair > 1)
+        throw Error("invalid Git source repair flag");
+    ValidPathInfo::makeGitSource(store, name, oid);
+    GitObjectSource source{.oid = oid};
+    if (supportsGitSourceRecipes(conn.version)) {
+        auto origin = readInt(conn.from);
+        if (origin > uint64_t(GitObjectSource::Origin::Snapshot))
+            throw Error("invalid Git source origin %d", origin);
+        source.origin = GitObjectSource::Origin(origin);
+        if (source.origin == GitObjectSource::Origin::Filtered) {
+            auto base = readString(conn.from, 80);
+            source.filterBase = Hash::parseAnyPrefixed(base);
+            if (base != source.filterBase->to_string(HashFormat::Base16, true) || source.filterBase->algo != oid.algo)
+                throw Error("invalid filtered Git source base");
+            source.filterText = readString(conn.from, 1 << 20);
+        }
+    }
+    return {.name = name, .source = std::move(source), .repair = bool(repair)};
+}
+
+void WorkerProto::Serialise<WorkerProto::GitSourceRequest>::write(
+    const StoreDirConfig & store, WriteConn conn, const GitSourceRequest & request)
+{
+    requireGitSourceImport(conn.version);
+    checkName(request.name);
+    ValidPathInfo::makeGitSource(store, request.name, request.source.oid);
+    // Identity is the object ID alone; the daemon's helpers own object access.
+    conn.to << request.name << request.source.oid.to_string(HashFormat::Base16, true) << request.repair;
+    // Older daemons get the identity only: the path still works locally, but
+    // they cannot describe it to binary caches.
+    if (supportsGitSourceRecipes(conn.version)) {
+        conn.to << uint64_t(request.source.origin);
+        if (request.source.origin == GitObjectSource::Origin::Filtered) {
+            if (!request.source.filterBase)
+                throw Error("filtered Git source has no base tree");
+            conn.to << request.source.filterBase->to_string(HashFormat::Base16, true) << request.source.filterText;
+        }
+    }
 }
 
 /* protocol-specific definitions */
@@ -329,15 +409,21 @@ void WorkerProto::Serialise<BuildResult>::write(
 ValidPathInfo WorkerProto::Serialise<ValidPathInfo>::read(const StoreDirConfig & store, ReadConn conn)
 {
     auto path = WorkerProto::Serialise<StorePath>::read(store, conn);
-    return ValidPathInfo{
+    ValidPathInfo info{
         std::move(path),
         WorkerProto::Serialise<UnkeyedValidPathInfo>::read(store, conn),
     };
+    if (!info.narHash)
+        info.validateGitSource(store);
+    return info;
 }
 
 void WorkerProto::Serialise<ValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const ValidPathInfo & pathInfo)
 {
+    checkPathInfo(conn.version, pathInfo);
+    if (!pathInfo.narHash)
+        pathInfo.validateGitSource(store);
     WorkerProto::write(store, conn, pathInfo.path);
     WorkerProto::write(store, conn, static_cast<const UnkeyedValidPathInfo &>(pathInfo));
 }
@@ -345,8 +431,12 @@ void WorkerProto::Serialise<ValidPathInfo>::write(
 UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const StoreDirConfig & store, ReadConn conn)
 {
     auto deriver = WorkerProto::Serialise<std::optional<StorePath>>::read(store, conn);
-    auto narHash = Hash::parseAny(readString(conn.from), HashAlgorithm::SHA256);
-    UnkeyedValidPathInfo info(store, narHash);
+    auto encodedHash = readString(conn.from);
+    bool gitOnly = encodedHash.starts_with("git:");
+    if (gitOnly && !supportsGitSourceMetadata(conn.version))
+        throw Unsupported("peer sent unnegotiated Git-only source metadata");
+    UnkeyedValidPathInfo info(
+        store, gitOnly ? std::nullopt : std::make_optional(Hash::parseAny(encodedHash, HashAlgorithm::SHA256)));
     info.deriver = std::move(deriver);
     info.references = WorkerProto::Serialise<StorePathSet>::read(store, conn);
     conn.from >> info.registrationTime >> info.narSize;
@@ -357,14 +447,19 @@ UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const St
     }
     if (conn.version.features.contains(WorkerProto::featureProvenance))
         info.provenance = Provenance::from_json_str_optional(readString(conn.from));
+    if (gitOnly)
+        info.setDatabaseHash(encodedHash);
     return info;
 }
 
 void WorkerProto::Serialise<UnkeyedValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const UnkeyedValidPathInfo & pathInfo)
 {
+    checkPathInfo(conn.version, pathInfo);
     WorkerProto::write(store, conn, pathInfo.deriver);
-    conn.to << pathInfo.narHash.to_string(HashFormat::Base16, false);
+    // Ordinary records keep their byte-for-byte legacy encoding. Only peers
+    // negotiating the Git descriptor extension may send the tagged variant.
+    conn.to << (pathInfo.narHash ? pathInfo.narHash->to_string(HashFormat::Base16, false) : pathInfo.databaseHash());
     WorkerProto::write(store, conn, pathInfo.references);
     conn.to << pathInfo.registrationTime << pathInfo.narSize;
     if (conn.version >= WorkerProto::Version{.number = {1, 16}}) {

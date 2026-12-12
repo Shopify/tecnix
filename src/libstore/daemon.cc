@@ -249,73 +249,7 @@ struct ClientSettings
         settings.getLocalSettings().buildCores = buildCores;
         settings.getWorkerSettings().useSubstitutes = useSubstitutes;
 
-        for (auto & i : overrides) {
-            auto & name(i.first);
-            auto & value(i.second);
-
-            auto setSubstituters = [&](Setting<std::vector<StoreReference>> & res) {
-                if (name != res.name && res.aliases.count(name) == 0)
-                    return false;
-                std::set<StoreReference> trusted = settings.trustedSubstituters;
-                for (auto & ref : settings.getWorkerSettings().substituters.get())
-                    trusted.insert(ref);
-                std::vector<StoreReference> subs;
-                auto ss = tokenizeString<Strings>(value);
-                for (auto & s : ss) {
-                    auto ref = StoreReference::parse(s);
-                    auto tryTrust = [&] {
-                        if (trusted.count(ref))
-                            return true;
-                        if (auto * specified = std::get_if<StoreReference::Specified>(&ref.variant);
-                            specified && !hasSuffix(specified->authority, "/")) {
-                            specified->authority += "/";
-                            if (trusted.count(ref))
-                                return true;
-                        }
-                        return false;
-                    };
-                    if (tryTrust())
-                        subs.push_back(std::move(ref));
-                    else
-                        warn(
-                            "ignoring untrusted substituter '%s', you are not a trusted user.\n"
-                            "Run `man nix.conf` for more information on the `substituters` configuration option.",
-                            s);
-                }
-                res = std::move(subs);
-                return true;
-            };
-
-            try {
-                if (name == "ssh-auth-sock") // obsolete
-                    ;
-                else if (name == experimentalFeatureSettings.experimentalFeatures.name) {
-                    // We don’t want to forward the experimental features to
-                    // the daemon, as that could cause some pretty weird stuff
-                    if (parseFeatures(tokenizeString<StringSet>(value))
-                        != experimentalFeatureSettings.experimentalFeatures.get())
-                        debug("Ignoring the client-specified experimental features");
-                } else if (name == "plugin-files") {
-                    warn(
-                        "Ignoring the client-specified plugin-files.\n"
-                        "The client specifying plugins to the daemon never made sense, and was removed in Nix >=2.14.");
-                } else if (
-                    trusted || name == settings.getWorkerSettings().buildTimeout.name
-                    || name == settings.getWorkerSettings().maxSilentTime.name
-                    || name == settings.getWorkerSettings().pollInterval.name || name == "connect-timeout"
-                    || name == loggerSettings.sessionId.name || (name == "builders" && value == "")) {
-                    settings.set(name, value);
-                    fileTransferSettings.set(name, value);
-                } else if (setSubstituters(settings.getWorkerSettings().substituters))
-                    ;
-                else
-                    warn(
-                        "ignoring the client-specified setting '%s', because it is a restricted setting and you are not a trusted user",
-                        name);
-            } catch (UsageError & e) {
-                logWarning(e.info());
-            }
-        }
+        applyClientSettingsOverrides(overrides, trusted);
     }
 };
 
@@ -403,6 +337,34 @@ static void performOp(
         break;
     }
 
+    case WorkerProto::Op::AddGitSource: {
+        auto request = WorkerProto::Serialise<WorkerProto::GitSourceRequest>::read(*store, rconn);
+        logger->startWork();
+        if (recursive)
+            throw Unsupported("Git source imports are not supported by recursive stores");
+        // An object ID is not authorization to read the daemon's repository.
+        // Until repository-level authorization exists, require a trusted client.
+        if (!trusted)
+            throw Error("Git source imports currently require a trusted daemon client");
+        auto path = store->addGitSource(request.name, request.source, RepairFlag(request.repair));
+        auto info = store->queryPathInfo(path);
+        WorkerProto::checkPathInfo(conn.protoVersion, *info);
+        logger->stopWork();
+        WorkerProto::write(*store, wconn, *info);
+        break;
+    }
+
+    case WorkerProto::Op::QueryGitSourceRecipe: {
+        if (!WorkerProto::supportsGitSourceRecipes(conn.protoVersion))
+            throw Error("Git source recipes were not negotiated");
+        auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
+        logger->startWork();
+        auto recipe = path.isGit() ? store->queryGitSourceRecipe(path) : std::nullopt;
+        logger->stopWork();
+        wconn.to << (recipe ? recipe->to_string(*store, path) : "");
+        break;
+    }
+
     case WorkerProto::Op::QueryDeriver: {
         auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
         logger->startWork();
@@ -461,6 +423,7 @@ static void performOp(
                     source, name, dumpMethod, contentAddressMethod, hashAlgo, refs, repair, provenance);
                 return store->queryPathInfo(path);
             }();
+            pathInfo->requireNarHash();
             logger->stopWork();
 
             WorkerProto::Serialise<ValidPathInfo>::write(*store, wconn, *pathInfo);
@@ -878,6 +841,7 @@ static void performOp(
         logger->startWork();
         try {
             info = store->queryPathInfo(path);
+            WorkerProto::checkPathInfo(conn.protoVersion, *info);
         } catch (InvalidPath &) {
         }
         logger->stopWork();
@@ -903,8 +867,10 @@ static void performOp(
                     co_await store->queryPathInfos(
                         paths, [&](std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> results) {
                             for (auto & [path, info] : results)
-                                if (info)
+                                if (info) {
+                                    WorkerProto::checkPathInfo(conn.protoVersion, *info);
                                     infos.push_back(*info);
+                                }
                         });
                 },
                 [&](std::exception_ptr e) { ex = e; });
@@ -953,6 +919,7 @@ static void performOp(
     case WorkerProto::Op::NarFromPath: {
         auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
         logger->startWork();
+        store->queryPathInfo(path)->requireNarHash();
         logger->stopWork();
         store->narFromPath(path, conn.to);
         break;
@@ -1110,10 +1077,24 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
     auto version = WorkerProto::latest;
     if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
         version.features.erase(std::string(WorkerProto::featureProvenance));
+    if (!experimentalFeatureSettings.isEnabled(Xp::GitSourceImports))
+        version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
+    if (!trusted || recursive || !store->supportsGitSourceImports() || !WorkerProto::supportsGitSourceMetadata(version))
+        version.features.erase(std::string(WorkerProto::featureGitSourceImport));
+    // Asking for a recipe reads only: a client that may not import may still
+    // copy a filtered tree, and its recipe with it.
+    if (recursive || !WorkerProto::supportsGitSourceMetadata(version))
+        version.features.erase(std::string(WorkerProto::featureGitSourceRecipe));
     conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, version);
 
     if (conn.protoVersion.number < WorkerProto::minimum.number)
         throw Error("the Nix client version is too old");
+
+    // A recursive connection's store allows only its build's paths. Any other
+    // untrusted client must not make the daemon record what only its Git
+    // source provider can read.
+    if (!trusted && !recursive)
+        store->restrictGitSourceProviders();
 
     conn.to = std::move(to);
     conn.from = std::move(from);

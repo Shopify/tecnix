@@ -713,8 +713,15 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
                 continue;
             if (shouldDelete) {
                 try {
+                    prepareGitSourceDeletion(path);
                     invalidatePathChecked(path);
-                    deleteFromStore(path.to_string(), true);
+                    if (path.isGit()) {
+                        // Outside the store directory: delegate to the helper.
+                        uint64_t bytesFreed = 0;
+                        deleteStorePath(toRealPath(path), bytesFreed, true);
+                        results.paths.insert(printStorePath(path));
+                    } else
+                        deleteFromStore(path.to_string(), true);
                     referrersCache.erase(path);
                 } catch (PathInUse & e) {
                     // If we end up here, it's likely a new occurrence
@@ -745,6 +752,17 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
             AutoCloseDir dir(opendir(config->realStoreDir.get().string().c_str()));
             if (!dir)
                 throw SysError("opening directory %1%", PathFmt(config->realStoreDir.get()));
+
+            // Retry helper cleanup even after a crash left only a lifecycle
+            // marker and no destination. Scan our metadata, not source contents.
+            if (pathExists(gitSourceStateDir))
+                for (auto & entry : std::filesystem::directory_iterator(gitSourceStateDir)) {
+                    checkInterrupt();
+                    auto name = entry.path().filename().string();
+                    auto path = StorePath::isGitBaseName(name) ? StorePath::parseGitBaseName(name)
+                                                               : parseStorePath(storeDir + "/" + name);
+                    deleteReferrersClosure(path);
+                }
 
             /* Read the store and delete all paths that are invalid or
                unreachable. We don't use readDirectory() here so that

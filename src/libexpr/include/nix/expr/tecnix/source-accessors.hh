@@ -23,6 +23,25 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state);
  * read records nothing: callers record the part of the manifest they observe.
  */
 const nlohmann::json & getTecnixManifestJson(EvalState & state);
+/** `.meta/manifest.json`'s bytes from the Tecnix repo accessor, recording nothing. */
+std::string readTecnixManifestUnrecorded(EvalState & state);
+
+/**
+ * The World-relative path of `path`, if it denotes a World path: a path of
+ * the Tecnix repository accessor, one below its mount (`world-repo`), or a
+ * physical path below the checkout. nullopt otherwise.
+ */
+std::optional<CanonPath> getTecnixRepoRelPath(EvalState & state, const SourcePath & path);
+
+/**
+ * In a Worldtree workspace: store a Git object (a blob's bytes, or a tree payload
+ * without header) where Worldtree's object index serves it, returning its ID.
+ * Empty outside Worldtree.
+ */
+std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter(const EvalState & state);
+
+/** Route physical checkout paths through the pinned, dirty-checked Git accessor. */
+ref<SourceAccessor> makeGitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next);
 
 /** Resolve a checkout's HEAD to a commit SHA (throws if it has none). */
 std::string resolveCheckoutHeadRev(const std::string & checkoutPath);

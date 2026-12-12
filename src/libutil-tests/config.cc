@@ -327,4 +327,17 @@ TEST(Config, applyConfigInvalidThrows)
     ASSERT_THROW(config.applyConfig("value == key"), UsageError);
     ASSERT_THROW(config.applyConfig("value "), UsageError);
 }
+
+TEST(Config, gitSourceImportsIsLinuxOnly)
+{
+    ExperimentalFeatureSettings xp;
+#ifdef __APPLE__
+    ASSERT_THROW(xp.set("experimental-features", "git-source-imports"), UsageError);
+    ASSERT_THROW(xp.set("extra-experimental-features", "git-source-imports"), UsageError);
+    ASSERT_FALSE(xp.isEnabled(Xp::GitSourceImports));
+#else
+    xp.set("experimental-features", "git-source-imports");
+    ASSERT_TRUE(xp.isEnabled(Xp::GitSourceImports));
+#endif
+}
 } // namespace nix

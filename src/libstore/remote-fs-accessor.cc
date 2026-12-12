@@ -27,10 +27,10 @@ std::shared_ptr<SourceAccessor> RemoteFSAccessor::accessObject(const StorePath &
     auto info = store->queryPathInfo(storePath);
 
     // Cache the mapping from store path to NAR hash
-    narHashes.emplace(storePath.hashPart(), info->narHash);
+    narHashes.emplace(storePath.hashPart(), info->requireNarHash());
 
     // Get or create the NAR accessor
-    return narCache.getOrInsert(info->narHash, [&](Sink & sink) { store->narFromPath(storePath, sink); });
+    return narCache.getOrInsert(info->requireNarHash(), [&](Sink & sink) { store->narFromPath(storePath, sink); });
 }
 
 std::optional<SourceAccessor::Stat> RemoteFSAccessor::maybeLstat(const CanonPath & path)

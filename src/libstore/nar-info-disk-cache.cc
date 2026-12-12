@@ -277,7 +277,7 @@ public:
                 narInfo->fileSize = queryNAR.getInt(5);
                 narInfo->narSize = queryNAR.getInt(7);
                 for (auto & r : tokenizeString<Strings>(queryNAR.getStr(8), " "))
-                    narInfo->references.insert(StorePath(r));
+                    narInfo->references.insert(StorePath::fromBaseName(r)); // Bare object IDs name Git sources.
                 if (!queryNAR.isNull(9))
                     narInfo->deriver = StorePath(queryNAR.getStr(9));
                 for (auto & sig : tokenizeString<Strings>(queryNAR.getStr(10), " "))
@@ -333,6 +333,17 @@ public:
 
             auto & cache(getCache(*state, uri));
 
+            if (info && !info->narHash) {
+                // This cache's legacy rows promise NAR metadata. Do not cache
+                // Git descriptors here; also remove any stale row for the path.
+                SQLiteStmt(state->db, "delete from NARs where cache = ? and hashPart = ?")
+                    .use()
+                    .apply(cache.info.id)
+                    .apply(hashPart)
+                    .exec();
+                return;
+            }
+
             if (info) {
 
                 auto narInfo = std::dynamic_pointer_cast<const NarInfo>(info);
@@ -349,7 +360,7 @@ public:
                         narInfo && narInfo->fileHash ? narInfo->fileHash->to_string(HashFormat::Nix32, true) : "",
                         narInfo && narInfo->fileHash)
                     .apply(narInfo ? narInfo->fileSize : 0, narInfo != 0 && narInfo->fileSize)
-                    .apply(info->narHash.to_string(HashFormat::Nix32, true))
+                    .apply(info->requireNarHash().to_string(HashFormat::Nix32, true))
                     .apply(info->narSize)
                     .apply(concatStringsSep(" ", info->shortRefs()))
                     .apply(info->deriver ? std::string(info->deriver->to_string()) : "", (bool) info->deriver)

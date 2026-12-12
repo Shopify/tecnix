@@ -26,18 +26,34 @@ static std::filesystem::path canonicaliseStorePathCandidate(std::string_view pat
 StorePath StoreDirConfig::parseStorePath(std::string_view path) const
 {
     auto p = canonicaliseStorePathCandidate(path);
-    if (p.parent_path() != storeDir)
-        throw BadStorePath("path %s is not in the Nix store", PathFmt(p));
-    return StorePath(p.filename().string());
+    if (p.parent_path() == storeDir)
+        return StorePath(p.filename().string());
+    if (p.parent_path() == gitSourceDir())
+        return StorePath::parseGitBaseName(p.filename().string());
+    throw BadStorePath("path %s is not in the Nix store", PathFmt(p));
+}
+
+std::string StoreDirConfig::gitSourceDir() const
+{
+    // The store directory's sibling `git`. String operations only: this runs
+    // for every store path parsed or checked (`std::filesystem::path` splits
+    // its components on construction).
+    std::string_view dir = storeDir;
+    auto slash = dir.rfind('/');
+    if (slash == std::string_view::npos)
+        return "git";
+    return std::string(dir.substr(0, slash)) + "/git";
 }
 
 std::optional<StorePath> StoreDirConfig::maybeParseStorePath(std::string_view path) const
 {
     try {
         auto p = canonicaliseStorePathCandidate(path);
-        if (p.parent_path() != storeDir)
-            return {};
-        return StorePath(p.filename().string());
+        if (p.parent_path() == storeDir)
+            return StorePath(p.filename().string());
+        if (p.parent_path() == gitSourceDir())
+            return StorePath::parseGitBaseName(p.filename().string());
+        return {};
     } catch (Error &) {
         return {};
     }
@@ -58,7 +74,7 @@ StorePathSet StoreDirConfig::parseStorePathSet(const StringSet & paths) const
 
 std::string StoreDirConfig::printStorePath(const StorePath & path) const
 {
-    return (storeDir + "/").append(path.to_string());
+    return ((path.isGit() ? gitSourceDir() : storeDir) + "/").append(path.to_string());
 }
 
 StringSet StoreDirConfig::printStorePathSet(const StorePathSet & paths) const

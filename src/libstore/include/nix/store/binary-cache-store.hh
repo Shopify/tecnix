@@ -173,6 +173,27 @@ private:
 
     std::string narInfoFileFor(const StorePath & storePath);
 
+    /** `<oid>.gitsource`: the recipe of a Git source path. */
+    std::string gitSourceRecipeFileFor(const StorePath & path);
+
+    /**
+     * `git/<oid>.nar`: a Git source path's object as an uncompressed NAR, which
+     * a server may send with an HTTP `Content-Encoding`. Nix never writes one:
+     * a cache serves them from its own Git objects.
+     */
+    std::string gitSourceNarFileFor(const StorePath & path);
+
+    /**
+     * `git/<oid>.published`: says a closure published here names the committed
+     * Git object (or a filtered tree published here is built from it), so a
+     * server that generates `git/<oid>.nar` for this cache's readers may serve
+     * it. A marker, not the object: it holds only the object ID.
+     */
+    std::string gitSourcePublishedFileFor(const StorePath & path);
+
+    /** Write `path`'s published marker, unless it exists (or `repair`). */
+    void markGitSourcePublished(const StorePath & path, RepairFlag repair);
+
     void writeNarInfo(ref<NarInfo> narInfo);
 
     /**
@@ -203,6 +224,15 @@ private:
 public:
 
     bool isValidPathUncached(const StorePath & path) override;
+
+    void
+    addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair) override;
+
+    std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path) override;
+
+    bool hasGitSourceNar(const StorePath & path) override;
+
+    void gitSourceNarFromPath(const StorePath & path, Sink & sink) override;
 
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;

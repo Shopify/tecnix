@@ -262,6 +262,9 @@ struct EvalState::TecnixEvalData
      */
     mutable std::once_flag worldtreeControlConnFlag;
     mutable std::shared_ptr<WorldtreeConn> worldtreeControlConn_;
+    /** For object uploads; also in historical (`--ref`) evaluations. */
+    mutable std::once_flag worldtreeUploadConnFlag;
+    mutable std::shared_ptr<WorldtreeConn> worldtreeUploadConn_;
 };
 
 } // namespace nix

@@ -131,9 +131,23 @@ const ContentAddress * getDerivationCA(const BasicDerivation & drv)
 static asio::awaitable<void> querySubstitutablePathInfosAsync(
     Store & store,
     const std::list<ref<Store>> & substituters,
-    const StorePathCAMap & paths,
+    const StorePathCAMap & allPaths,
     SubstitutablePathInfos & infos)
 {
+    // Git source paths have no `.narinfo` to ask for. With a provider
+    // (Worldtree) they are obtainable without a download, independent of
+    // `substitute`: the provider is not a binary cache. A store that fetches
+    // Git objects from binary caches assumes they do (sizes unknown), as
+    // `querySubstitutablePaths` does.
+    StorePathCAMap paths;
+    for (auto & [path, ca] : allPaths)
+        if (!path.isGit())
+            paths.emplace(path, ca);
+        else if (
+            store.hasGitSourceProvider()
+            || (store.acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
+            infos.insert_or_assign(path, SubstitutablePathInfo{.downloadSize = 0, .narSize = 0});
+
     if (!settings.getWorkerSettings().useSubstitutes)
         co_return;
 
@@ -175,6 +189,7 @@ static asio::awaitable<void> querySubstitutablePathInfosAsync(
                 if (sub->storeDir != store.storeDir && !(info->isContentAddressed(*sub) && info->references.empty()))
                     continue;
 
+                info->requireNarHash(); // Legacy substitution metadata promises a NAR transfer.
                 auto narInfo = std::dynamic_pointer_cast<const NarInfo>(std::shared_ptr<const ValidPathInfo>(info));
                 infos.insert_or_assign(
                     path.first,

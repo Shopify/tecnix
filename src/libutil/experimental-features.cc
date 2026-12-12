@@ -25,7 +25,7 @@ struct ExperimentalFeatureDetails
  * feature, we either have no issue at all if few features are not added
  * at the end of the list, or a proper merge conflict if they are.
  */
-constexpr size_t numXpFeatures = 1 + static_cast<size_t>(Xp::CNSA);
+constexpr size_t numXpFeatures = 1 + static_cast<size_t>(Xp::GitSourceImports);
 
 constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails = {{
     {
@@ -312,6 +312,26 @@ constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails
             Enable support for keys and signatures using algorithms from the
             Commercial National Security Algorithm (CNSA) Suite: ECDSA P-384
             and ML-DSA-44, ML-DSA-65, and ML-DSA-87.
+        )",
+        .trackingUrl = "",
+    },
+    {
+        .tag = Xp::GitSourceImports,
+        .name = "git-source-imports",
+        .description = R"(
+            Allow Git source paths (`/nix/git/<object id>`, beside the store): store
+            objects named by a raw Git tree or blob ID and provided by a Git source
+            provider, such as a Worldtree mount (`git-source-worldtree`).
+
+            With this feature a daemon can record, substitute and build with Git
+            source paths that other machines produced, and clients can query them.
+            Evaluation turns paths into Git source paths only with the
+            [`git-source-imports`](@docroot@/command-ref/conf-file.md#conf-git-source-imports)
+            setting as well; without it, imports stay ordinary store paths.
+
+            Implies [`git-hashing`](#xp-feature-git-hashing).
+
+            Linux only for now: on macOS, enabling this feature is an error.
         )",
         .trackingUrl = "",
     },

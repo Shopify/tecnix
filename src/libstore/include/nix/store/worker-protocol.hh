@@ -6,6 +6,7 @@
 #include <compare>
 
 #include "nix/store/common-protocol.hh"
+#include "nix/util/source-accessor.hh"
 
 namespace nix {
 
@@ -115,6 +116,22 @@ struct WorkerProto
     static constexpr std::string_view featureVersionedAddToStoreMultiple = "versionedAddToStoreMultiple";
     static constexpr std::string_view featureAddTempRoots = "addTempRoots";
     static constexpr std::string_view featureQueryPathInfos = "queryPathInfos";
+    static constexpr std::string_view featureGitSourceMetadata = "tecnixGitSourceMetadataV1";
+    static constexpr std::string_view featureGitSourceImport = "tecnixGitSourceImportV1";
+    /** Imports carry their origin (`GitObjectSource::Origin`); `QueryGitSourceRecipe`. */
+    static constexpr std::string_view featureGitSourceRecipe = "tecnixGitSourceRecipeV1";
+
+    static bool supportsGitSourceMetadata(const Version & version);
+    static void requireGitSourceImport(const Version & version);
+    static bool supportsGitSourceRecipes(const Version & version);
+    static void checkPathInfo(const Version & version, const UnkeyedValidPathInfo & info);
+
+    struct GitSourceRequest
+    {
+        std::string name;
+        GitObjectSource source;
+        bool repair = false;
+    };
 
     /**
      * A unidirectional read connection, to be used by the read half of the
@@ -242,6 +259,8 @@ enum struct WorkerProto::Op : uint64_t {
     QueryActiveBuilds = 48,
     AddTempRoots = 49,
     QueryPathInfos = 50,
+    AddGitSource = 0x74656301,         // Tecnix extension; requires negotiated import + metadata features.
+    QueryGitSourceRecipe = 0x74656302, // Tecnix extension; requires the negotiated recipe feature.
 };
 
 struct WorkerProto::ClientHandshakeInfo
@@ -328,6 +347,8 @@ template<>
 DECLARE_WORKER_SERIALISER(std::optional<std::chrono::microseconds>);
 template<>
 DECLARE_WORKER_SERIALISER(WorkerProto::ClientHandshakeInfo);
+template<>
+DECLARE_WORKER_SERIALISER(WorkerProto::GitSourceRequest);
 
 template<typename T>
 DECLARE_WORKER_SERIALISER(std::vector<T>);

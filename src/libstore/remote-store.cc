@@ -87,6 +87,11 @@ void RemoteStore::initConnection(Connection & conn, const std::map<std::string, 
             auto version = WorkerProto::latest;
             if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
                 version.features.erase(std::string(WorkerProto::featureProvenance));
+            if (!experimentalFeatureSettings.isEnabled(Xp::GitSourceImports)) {
+                version.features.erase(std::string(WorkerProto::featureGitSourceMetadata));
+                version.features.erase(std::string(WorkerProto::featureGitSourceImport));
+                version.features.erase(std::string(WorkerProto::featureGitSourceRecipe));
+            }
             conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, version);
             if (conn.protoVersion.number < WorkerProto::minimum.number)
                 throw Error("the Nix daemon version is too old");
@@ -272,8 +277,12 @@ void RemoteStore::queryPathInfoUncached(
         });
         if (!info)
             callback(nullptr);
-        else
-            callback(std::make_shared<ValidPathInfo>(StorePath{path}, *info));
+        else {
+            auto keyed = std::make_shared<ValidPathInfo>(StorePath{path}, *info);
+            if (!keyed->narHash)
+                keyed->validateGitSource(*this);
+            callback(keyed);
+        }
     } catch (...) {
         callback.rethrow();
     }
@@ -539,14 +548,59 @@ StorePath RemoteStore::addToStoreFromDump(
     return storePath;
 }
 
+std::optional<GitSourceRecipe> RemoteStore::queryGitSourceRecipe(const StorePath & path)
+{
+    if (!path.isGit())
+        return std::nullopt;
+    auto conn(getConnection());
+    if (!WorkerProto::supportsGitSourceRecipes(conn->protoVersion))
+        return std::nullopt;
+    conn->to << WorkerProto::Op::QueryGitSourceRecipe;
+    WorkerProto::write(*this, *conn, path);
+    conn.processStderr();
+    auto text = readString(conn->from);
+    if (text.empty())
+        return std::nullopt;
+    auto [described, recipe] = GitSourceRecipe::parse(*this, text, printStorePath(path));
+    if (described != path)
+        throw Error("daemon returned the recipe of a different Git source path");
+    return recipe;
+}
+
+StorePath RemoteStore::addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair)
+{
+    experimentalFeatureSettings.require(Xp::GitSourceImports);
+    auto expected = ValidPathInfo::makeGitSource(*this, name, source.oid);
+    // Repair may invalidate the old row even if rematerialization then fails.
+    invalidatePathInfoCacheFor(expected.path);
+    auto conn(getConnection());
+    WorkerProto::requireGitSourceImport(conn->protoVersion);
+    // Serialize/validate before emitting the opcode, so local errors cannot
+    // leave a half-written request on a reusable connection.
+    StringSink request;
+    WorkerProto::write(
+        *this,
+        {.to = request, .version = conn->protoVersion},
+        WorkerProto::GitSourceRequest{.name = std::string(name), .source = source, .repair = bool(repair)});
+    conn->to << WorkerProto::Op::AddGitSource;
+    conn->to(request.s);
+    conn.processStderr();
+    auto info = WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn);
+    if (info.narHash || info.path != expected.path || info.ca != expected.ca || !info.references.empty())
+        throw Error("daemon returned a different Git source identity");
+    invalidatePathInfoCacheFor(expected.path);
+    return info.path;
+}
+
 void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    info.requireNarHash();
     auto conn(getConnection());
 
     conn->to << WorkerProto::Op::AddToStoreNar;
     WorkerProto::write(*this, *conn, info.path);
     WorkerProto::write(*this, *conn, info.deriver);
-    conn->to << info.narHash.to_string(HashFormat::Base16, false);
+    conn->to << info.requireNarHash().to_string(HashFormat::Base16, false);
     WorkerProto::write(*this, *conn, info.references);
     conn->to << info.registrationTime << info.narSize << info.ultimate;
     WorkerProto::write(*this, *conn, info.sigs);
@@ -568,6 +622,8 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
 void RemoteStore::addMultipleToStore(
     PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     if (getConnection()->protoVersion.number < WorkerProto::Version::Number{1, 32}) {
         Store::addMultipleToStore(std::move(pathsToCopy), act, repair, checkSigs);
         return;

@@ -958,7 +958,7 @@ struct GitInputScheme : InputScheme
                   }();
 
         settings.getCache()->upsert(
-            cacheKey, {{"hash", store.queryPathInfo(storePath)->narHash.to_string(HashFormat::SRI, true)}});
+            cacheKey, {{"hash", store.queryPathInfo(storePath)->requireNarHash().to_string(HashFormat::SRI, true)}});
 
         return makeAccessor(storePath);
     }

@@ -10,6 +10,7 @@
 #include "nix/util/sync.hh"
 #include "nix/util/configuration.hh"
 #include "nix/store/path-info.hh"
+#include "nix/store/git-source-recipe.hh"
 #include "nix/util/repair-flag.hh"
 #include "nix/store/store-dir-config.hh"
 #include "nix/store/store-reference.hh"
@@ -559,6 +560,39 @@ public:
     virtual StorePathSet querySubstitutablePaths(const StorePathSet & paths);
 
     /**
+     * Whether this store can record Git source paths (`/nix/git/<oid>`) on
+     * demand from a provider such as a Worldtree mount. Stores that keep the
+     * bytes themselves may also fetch them from binary caches
+     * (`acceptsGitSourceNars()`).
+     */
+    virtual bool hasGitSourceProvider() const
+    {
+        return false;
+    }
+
+    /**
+     * Record the Git source path `path` if the provider has its object.
+     * With `repair`, a provider that writes the object makes it again, and
+     * the object of one whose bytes this store cannot write is checked.
+     * @return false if there is no provider or it lacks the object.
+     */
+    virtual bool provideGitSource(const StorePath & path, RepairFlag repair = NoRepair)
+    {
+        return false;
+    }
+
+    /**
+     * Called by the daemon for a connection whose client is not trusted. A Git
+     * source provider serves what this daemon can read (a Worldtree workspace's
+     * objects, or what a fetching materializer reaches with the daemon's
+     * identity), and knowing an object ID must not let such a client read it,
+     * as `AddGitSource` refuses it too. So no provider makes a new Git source
+     * path valid for this store: the client gets the Git sources already here,
+     * or a binary cache's.
+     */
+    virtual void restrictGitSourceProviders() {}
+
+    /**
      * Query substitute info (i.e. references, derivers and download
      * sizes) of a map of paths to their optional ca values. The info of
      * the first succeeding substituter for each path will be returned.
@@ -614,6 +648,81 @@ public:
         const StorePathSet & references = StorePathSet(),
         PathFilter & filter = defaultPathFilter,
         RepairFlag repair = NoRepair);
+
+    /**
+     * Materialize a raw Git source through the store's trusted materializer.
+     * Implementations must not fall back to NAR ingestion or native copying.
+     * The executable is store/daemon configuration, never a client argument.
+     * Stores without Git source support fail explicitly.
+     */
+    virtual bool supportsGitSourceImports() const
+    {
+        return false;
+    }
+
+    /**
+     * How the valid Git source path `path` was made, if it is not (known to
+     * be) a committed object: a filtered tree's recipe, or a snapshot.
+     */
+    virtual std::optional<GitSourceRecipe> queryGitSourceRecipe(const StorePath & path)
+    {
+        return std::nullopt;
+    }
+
+    /**
+     * Copy target for the Git source path `path`: make it valid here, or
+     * describe it. `recipe` is how the source store made it (absent for a
+     * committed object). Stores import it through their Git source provider;
+     * binary caches publish the recipe instead of bytes.
+     */
+    virtual void
+    addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair);
+
+    virtual StorePath addGitSource(std::string_view name, const GitObjectSource & source, RepairFlag repair = NoRepair)
+    {
+        unsupported("addGitSource");
+    }
+
+    /**
+     * Whether this store keeps the bytes of its Git source paths itself and
+     * rebuilds filtered trees from their recipes, so that a Git object fetched
+     * as a NAR from a binary cache can be verified by its Git ID and recorded
+     * (`addGitSourceFromNar()`). A store whose `/nix/git` is an external
+     * provider's (Worldtree) never does.
+     */
+    virtual bool acceptsGitSourceNars() const
+    {
+        return false;
+    }
+
+    /**
+     * Record the Git source path `path` from `nar`, the NAR serialisation of
+     * its object, only if those files hash to its Git object ID. `from` names
+     * where the NAR came from, for errors.
+     */
+    virtual void
+    addGitSourceFromNar(const StorePath & path, Source & nar, std::string_view from, RepairFlag repair = NoRepair)
+    {
+        unsupported("addGitSourceFromNar");
+    }
+
+    /**
+     * Whether this store, as a substituter, serves the object of the Git
+     * source path `path` as a NAR (a binary cache's `git/<oid>.nar`). A Git ID
+     * is verified by whoever records it, so no signature is involved.
+     */
+    virtual bool hasGitSourceNar(const StorePath & path)
+    {
+        return false;
+    }
+
+    /**
+     * Write the NAR `hasGitSourceNar()` says this store serves to `sink`.
+     */
+    virtual void gitSourceNarFromPath(const StorePath & path, Sink & sink)
+    {
+        unsupported("gitSourceNarFromPath");
+    }
 
     /**
      * Copy the contents of a path to the store and register the
@@ -802,6 +911,24 @@ public:
      * given path.
      */
     virtual std::shared_ptr<SourceAccessor> getFSAccessor(const StorePath & path, bool requireValidPath = true) = 0;
+
+    /**
+     * @return An object to access the Git source directory (`gitSourceDir()`,
+     * e.g. `/nix/git`) across all Git source paths, with paths relative to
+     * that directory. nullptr if this store cannot read Git source paths
+     * from a local file system.
+     */
+    virtual std::shared_ptr<SourceAccessor> getGitSourceFSAccessor(bool requireValidPath = true)
+    {
+        return nullptr;
+    }
+
+    /**
+     * The Git object ID of what the Git source path `path` holds now, hashed
+     * from its bytes through `getGitSourceFSAccessor()`: a Git source path's
+     * content check, as a NAR hash is an ordinary path's.
+     */
+    Hash computeGitSourceHash(const StorePath & path);
 
     /**
      * Get an accessor for the store object or throw an Error if it's invalid or

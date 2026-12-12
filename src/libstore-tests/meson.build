@@ -64,6 +64,10 @@ sources = files(
   'downstream-placeholder.cc',
   'dummy-store.cc',
   'gcs-url.cc',
+  'git-source-import.cc',
+  'git-source-materializer.cc',
+  'git-source-path-info.cc',
+  'git-source-store-metadata.cc',
   'http-binary-cache-store.cc',
   'legacy-ssh-store.cc',
   'local-binary-cache-store.cc',
@@ -106,6 +110,13 @@ this_exe = executable(
   cpp_pch : do_pch ? [ 'pch/precompiled-headers.hh' ] : [],
 )
 
+# Installed beside nix-store-tests so the focused tests also work after install.
+git_source_test_helper = executable(
+  'nix-store-git-source-test-helper',
+  'git-source-materializer-helper.cc',
+  install : true,
+)
+
 test(
   meson.project_name(),
   this_exe,
@@ -115,6 +126,7 @@ test(
     'NIX_REMOTE' : meson.current_build_dir() / 'test-home' / 'store',
   },
   protocol : 'gtest',
+  depends : [ git_source_test_helper ],
 )
 
 # Build benchmarks if enabled

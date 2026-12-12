@@ -444,7 +444,7 @@ struct FileInputScheme : CurlInputScheme
            tarballs. */
         auto file = downloadFile(store, settings, getStrAttr(input.attrs, "url"), input.getName());
 
-        auto narHash = store.queryPathInfo(file.storePath)->narHash;
+        auto narHash = store.queryPathInfo(file.storePath)->requireNarHash();
         input.attrs.insert_or_assign("narHash", narHash.to_string(HashFormat::SRI, true));
 
         auto accessor = ref{store.getFSAccessor(file.storePath)};

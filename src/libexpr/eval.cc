@@ -1,4 +1,5 @@
 #include "nix/expr/eval.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "tecnix/eval-data.hh"
 #include "nix/expr/eval-error.hh"
 #include "nix/expr/eval-settings.hh"
@@ -30,6 +31,7 @@
 #include "nix/store/async-path-writer.hh"
 #include "nix/expr/parallel-eval.hh"
 #include "nix/expr/ingestion-stats.hh"
+#include "nix/expr/tecnix/source-accessors.hh"
 
 #include "parser-tab.hh"
 
@@ -266,28 +268,37 @@ EvalState::EvalState(
     , settings{settings}
     , symbols(StaticEvalSymbols::staticSymbolTable())
     , repair(NoRepair)
-    , storeFS(makeMountedSourceAccessor({
-          {CanonPath::root, makeEmptySourceAccessor()},
-          /* In the pure eval case, we can simply require
-             valid paths. However, in the *impure* eval
-             case this gets in the way of the union
-             mechanism, because an invalid access in the
-             upper layer will *not* be caught by the union
-             source accessor, but instead abort the entire
-             lookup.
+    , storeFS(makeMountedSourceAccessor([&] {
+        std::map<CanonPath, ref<SourceAccessor>> mounts{
+            {CanonPath::root, makeEmptySourceAccessor()},
+            /* In the pure eval case, we can simply require
+               valid paths. However, in the *impure* eval
+               case this gets in the way of the union
+               mechanism, because an invalid access in the
+               upper layer will *not* be caught by the union
+               source accessor, but instead abort the entire
+               lookup.
 
-             This happens when the store dir in the
-             ambient file system has a path (e.g. because
-             another Nix store there), but the relocated
-             store does not.
+               This happens when the store dir in the
+               ambient file system has a path (e.g. because
+               another Nix store there), but the relocated
+               store does not.
 
-             TODO make the various source accessors doing
-             access control all throw the same type of
-             exception, and make union source accessor
-             catch it, so we don't need to do this hack.
-           */
-          {CanonPath(store->storeDir), store->getFSAccessor(settings.pureEval)},
-      }))
+               TODO make the various source accessors doing
+               access control all throw the same type of
+               exception, and make union source accessor
+               catch it, so we don't need to do this hack.
+             */
+            {CanonPath(store->storeDir), store->getFSAccessor(settings.pureEval)},
+        };
+        /* Git source paths (`/nix/git/<oid>`) live beside the store; read
+           them through the store too, so relocated (chroot) stores work
+           and pure evaluation can see them. */
+        if (fetchSettings.gitSourceImports)
+            if (auto git = store->getGitSourceFSAccessor(settings.pureEval))
+                mounts.emplace(CanonPath(store->gitSourceDir()), ref<SourceAccessor>(git));
+        return mounts;
+    }()))
     , rootFS([&] {
         /* In pure eval mode, we provide a filesystem that only
            contains the Nix store.
@@ -301,6 +312,9 @@ EvalState::EvalState(
         auto accessor = settings.pureEval
                             ? storeFS.cast<SourceAccessor>()
                             : makeUnionSourceAccessor({getFSSourceAccessor(), storeFS}, storeFS.cast<SourceAccessor>());
+
+        if (fetchSettings.gitSourceImports)
+            accessor = makeGitSourceRootAccessor(*this, accessor);
 
         /* Apply access control if needed. */
         if (settings.restrictEval || settings.pureEval)
@@ -348,6 +362,16 @@ EvalState::EvalState(
     , attrSelects(make_ref<decltype(attrSelects)::element_type>())
     , executor{make_ref<Executor>(settings)}
 {
+    if (fetchSettings.gitSourceImports) {
+        experimentalFeatureSettings.require(Xp::GitSourceImports, "the 'git-source-imports' setting");
+        auto & roots = fetchSettings.gitSourceRoots.get();
+        if (roots.empty())
+            throw UsageError("git-source-imports requires at least one git-source-roots directory");
+        for (auto & root : roots)
+            if (!std::filesystem::path(root).is_absolute())
+                throw UsageError("git-source-roots entries must be absolute, got '%s'", root);
+    }
+
     corepkgsFS->setPathDisplay("<nix", ">");
     internalFS->setPathDisplay("«nix-internal»", "");
 

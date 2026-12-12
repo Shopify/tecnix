@@ -23,6 +23,7 @@ static uint64_t getStoreObjectsTotalSize(Store & store, const StorePathSet & clo
 {
     uint64_t totalNarSize = 0;
     for (auto & p : closure) {
+        // A Git source path's bytes are its provider's, not the store's: 0.
         totalNarSize += store.queryPathInfo(p)->narSize;
     }
     return totalNarSize;

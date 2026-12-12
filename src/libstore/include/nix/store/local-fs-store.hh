@@ -90,6 +90,7 @@ struct alignas(8) /* Work around ASAN failures on i686-linux. */
 
     ref<SourceAccessor> getFSAccessor(bool requireValidPath = true) override;
     std::shared_ptr<SourceAccessor> getFSAccessor(const StorePath & path, bool requireValidPath = true) override;
+    std::shared_ptr<SourceAccessor> getGitSourceFSAccessor(bool requireValidPath = true) override;
 
     /**
      * Creates symlink from the `gcRoot` to the `storePath` and
@@ -112,9 +113,15 @@ struct alignas(8) /* Work around ASAN failures on i686-linux. */
         return config.realStoreDir;
     }
 
+    /** Real directory of Git source paths: the real store's sibling `git`. */
+    std::filesystem::path getRealGitSourceDir()
+    {
+        return getRealStoreDir().parent_path() / "git";
+    }
+
     std::filesystem::path toRealPath(const StorePath & storePath)
     {
-        return getRealStoreDir() / storePath.to_string();
+        return (storePath.isGit() ? getRealGitSourceDir() : getRealStoreDir()) / storePath.to_string();
     }
 
     std::optional<std::string> getBuildLogExact(const StorePath & path) override;

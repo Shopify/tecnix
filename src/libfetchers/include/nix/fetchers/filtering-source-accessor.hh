@@ -53,6 +53,10 @@ struct FilteringSourceAccessor : SourceAccessor
 
     std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override;
 
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override;
+
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override;
+
     bool tracksEvalAccesses(const CanonPath & path) override;
 
     void recordEvalAccess(const CanonPath & path) override;

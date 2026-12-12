@@ -315,6 +315,12 @@ void LocalStore::optimiseStore(OptimiseStats & stats)
             addTempRoot(i);
             if (!isValidPath(i))
                 return; /* path was GC'ed, probably */
+            // Git-only sources are trusted helper output, potentially lazy
+            // mounts. Never traverse/hash/rewrite them for deduplication.
+            if (hasGitSourceMarker(i) || !queryPathInfo(i)->narHash) {
+                act.progress(++done, paths.size());
+                return;
+            }
             {
                 Activity act2(*logger, lvlTalkative, actUnknown, fmt("optimising path '%s'", printStorePath(i)));
                 optimisePath_(&act2, stats, config->realStoreDir.get() / i.to_string(), inodeHash, NoRepair);
