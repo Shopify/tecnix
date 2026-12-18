@@ -124,7 +124,7 @@ SQLite::~SQLite()
 
 void SQLite::isCache()
 {
-    exec("pragma synchronous = off");
+    exec("pragma synchronous = normal");
     exec("pragma main.journal_mode = wal");
 }
 
