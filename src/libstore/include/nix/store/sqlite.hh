@@ -71,7 +71,8 @@ struct SQLite
     }
 
     /**
-     * Disable synchronous mode, set truncate journal mode.
+     * Use normal synchronous mode with WAL journal mode so cache databases
+     * stay crash-safe across abrupt restarts without fsyncing every commit.
      */
     void isCache();
 
