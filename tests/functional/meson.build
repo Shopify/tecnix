@@ -72,6 +72,7 @@ suites = [
       'nix-build.sh',
       'gc-concurrent.sh',
       'repair.sh',
+      'repair-untrusted.sh',
       'fixed.sh',
       'export-graph.sh',
       'timeout.sh',
