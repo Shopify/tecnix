@@ -1099,7 +1099,7 @@ struct CmdFlakePrefetch : FlakeCommand, MixJSON
         auto originalRef = getFlakeRef();
         auto resolvedRef = originalRef.resolve(fetchSettings, *store);
         auto [storePath, accessor, lockedRef] = resolvedRef.input.fetchToStore(fetchSettings, *store);
-        auto hash = store->queryPathInfo(storePath)->narHash;
+        auto hash = store->queryPathInfo(storePath)->requireNarHash();
 
         if (json) {
             auto res = nlohmann::json::object();

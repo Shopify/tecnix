@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# git-source-fetch-cleanup DESTINATION
+#
+# The daemon's `git-source-cleanup` for git-source-fetch-materialize: removes
+# what it made, or a partial attempt. Idempotent; an absent destination is
+# done. Run as the materializer is (no environment but GIT_DIR, cwd `/`).
+set -euo pipefail
+
+[[ $# == 1 && $1 == /* ]] || {
+    echo "usage: git-source-fetch-cleanup DESTINATION" >&2
+    exit 1
+}
+if [[ -e $1 || -L $1 ]]; then
+    # Made read-only: writable again before removal. Symlinks are not followed.
+    [[ -L $1 ]] || chmod -R u+w "$1"
+    rm -rf -- "$1"
+fi

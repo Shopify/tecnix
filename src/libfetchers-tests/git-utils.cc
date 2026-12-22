@@ -15,6 +15,7 @@
 
 #include <git2/blob.h>
 #include <git2/tree.h>
+#include <git2/odb.h>
 #include <fstream>
 
 namespace nix {
@@ -118,6 +119,110 @@ TEST_F(GitUtilsTest, sink_basic)
     ASSERT_EQ(accessor->readDirectory(CanonPath("empty")).size(), 0u);
     ASSERT_EQ(accessor->readFile(CanonPath("links/foo")), "hello world");
 };
+
+TEST_F(GitUtilsTest, gitObjectSource_uses_raw_ids_without_root_modes)
+{
+    auto repo = openRepo();
+    auto sink = repo->getFileSystemObjectSink();
+    sink->createDirectory(CanonPath("dir"));
+    sink->createRegularFile(
+        CanonPath("dir/file"), [](CreateRegularFileSink & file) { writeString(file, "same bytes", false); });
+    sink->createRegularFile(
+        CanonPath("dir/executable"), [](CreateRegularFileSink & file) { writeString(file, "same bytes", true); });
+    sink->createSymlink(CanonPath("dir/link"), "same bytes");
+    auto tree = sink->flush();
+    auto accessor = repo->getAccessor(tree, {}, "test");
+
+    auto root = accessor->getGitObject(CanonPath::root);
+    ASSERT_TRUE(root);
+    EXPECT_EQ(root->oid, tree);
+    EXPECT_TRUE(std::filesystem::equivalent(root->gitDir, tmpDir / ".git"));
+    auto dir = accessor->getGitObject(CanonPath("dir"));
+    ASSERT_TRUE(dir);
+    EXPECT_EQ(dir->oid, repo->getSubtreeSha(tree, "dir"));
+
+    auto file = accessor->getGitObject(CanonPath("dir/file"));
+    ASSERT_TRUE(file);
+    EXPECT_EQ(file->oid, repo->getPathInfo(tree, "dir/file")->oid);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("dir/executable")), file);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("dir/link")), file);
+    EXPECT_THROW(accessor->getGitObject(CanonPath("missing")), FileNotFound);
+    EXPECT_THROW(accessor->getGitObject(CanonPath("dir/link/child")), FileNotFound);
+
+    // No wrapper tree: the blob can also be the accessor's root object.
+    auto blob = repo->getAccessor(file->oid, {}, "blob");
+    EXPECT_EQ(blob->getGitObject(CanonPath::root), file);
+    EXPECT_EQ(blob->readFile(CanonPath::root), "same bytes");
+    EXPECT_FALSE(blob->lstat(CanonPath::root).isExecutable);
+    EXPECT_THROW(blob->getGitObject(CanonPath("child")), FileNotFound);
+}
+
+TEST_F(GitUtilsTest, gitObjectSource_does_not_read_target_objects)
+{
+    // A real tree whose children are deliberately absent from the object
+    // database. Looking up their identity must not try to load their bytes.
+    git_repository * rawRepo = nullptr;
+    ASSERT_EQ(git_repository_open(&rawRepo, tmpDir.string().c_str()), 0);
+    Finally freeRepo([&]() { git_repository_free(rawRepo); });
+    git_odb * odb = nullptr;
+    ASSERT_EQ(git_repository_odb(&odb, rawRepo), 0);
+    Finally freeOdb([&]() { git_odb_free(odb); });
+
+    const std::string missingOid = "1111111111111111111111111111111111111111";
+    std::string contents;
+    for (auto entry : {"100644 file", "160000 gitlink", "40000 subtree"}) {
+        contents += entry;
+        contents += '\0';
+        contents.append(20, '\x11');
+    }
+    git_oid treeOid;
+    ASSERT_EQ(git_odb_write(&treeOid, odb, contents.data(), contents.size(), GIT_OBJECT_TREE), 0);
+    auto tree = Hash::parseNonSRIUnprefixed(git_oid_tostr_s(&treeOid), HashAlgorithm::SHA1);
+    auto expected = Hash::parseNonSRIUnprefixed(missingOid, HashAlgorithm::SHA1);
+    auto repo = openRepo();
+    EXPECT_FALSE(repo->hasObject(expected));
+    auto accessor = repo->getAccessor(tree, {}, "test");
+
+    for (auto path : {CanonPath("file"), CanonPath("subtree")}) {
+        auto source = accessor->getGitObject(path);
+        ASSERT_TRUE(source);
+        EXPECT_EQ(source->oid, expected);
+    }
+    EXPECT_THROW(accessor->readFile(CanonPath("file")), Error);
+    EXPECT_THROW(accessor->readDirectory(CanonPath("subtree")), Error);
+    EXPECT_THROW(accessor->getGitObject(CanonPath("gitlink")), Error);
+}
+
+TEST_F(GitUtilsTest, gitObjectSource_rejects_transformed_accessors)
+{
+    auto repo = openRepo();
+    auto sink = repo->getFileSystemObjectSink();
+    sink->createRegularFile(
+        CanonPath("file"), [](CreateRegularFileSink & file) { writeString(file, "content", false); });
+    auto tree = sink->flush();
+    for (auto options : {
+             GitAccessorOptions{.exportIgnore = true},
+             GitAccessorOptions{.submodules = true},
+         }) {
+        auto accessor = repo->getAccessor(tree, options, "test");
+        EXPECT_THROW(accessor->getGitObject(CanonPath::root), Error);
+    }
+}
+
+TEST_F(GitUtilsTest, gitObjectSource_tree_identity_retains_entry_modes)
+{
+    auto repo = openRepo();
+    auto makeTree = [&](bool executable) {
+        auto sink = repo->getFileSystemObjectSink();
+        sink->createRegularFile(
+            CanonPath("file"), [&](CreateRegularFileSink & file) { writeString(file, "same bytes", executable); });
+        return sink->flush();
+    };
+    auto regular = repo->getAccessor(makeTree(false), {}, "regular");
+    auto executable = repo->getAccessor(makeTree(true), {}, "executable");
+    EXPECT_NE(regular->getGitObject(CanonPath::root), executable->getGitObject(CanonPath::root));
+    EXPECT_EQ(regular->getGitObject(CanonPath("file")), executable->getGitObject(CanonPath("file")));
+}
 
 TEST_F(GitUtilsTest, sink_hardlink)
 {

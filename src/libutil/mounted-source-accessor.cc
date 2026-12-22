@@ -112,6 +112,27 @@ struct MountedSourceAccessorImpl : MountedSourceAccessor
         return accessor->getFingerprint(subpath);
     }
 
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        auto [accessor, subpath] = resolve(path);
+        return accessor->getSourceLocation(subpath);
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        // A nested mount changes the selected subtree. Its underlying Git
+        // object alone cannot describe the composite view.
+        bool hasChildMount = false;
+        mounts.cvisit_all([&](const auto & mount) {
+            if (mount.first != path && mount.first.isWithin(path))
+                hasChildMount = true;
+        });
+        if (hasChildMount)
+            return std::nullopt;
+        auto [accessor, subpath] = resolve(path);
+        return accessor->getGitObject(subpath);
+    }
+
     std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
     {
         auto [accessor, subpath] = resolve(path);

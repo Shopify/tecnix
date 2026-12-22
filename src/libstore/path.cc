@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
 #include "nix/store/store-dir-config.hh"
+#include "nix/util/hash.hh"
 #include "nix/util/json-utils.hh"
 
 namespace nix {
@@ -59,6 +61,38 @@ StorePath::StorePath(const Hash & hash, std::string_view _name)
     checkPathName(baseName, name());
 }
 
+StorePath::StorePath(GitTag, std::string baseName)
+    : baseName(std::move(baseName))
+    , git(true)
+{
+}
+
+StorePath StorePath::fromGitObject(const Hash & oid)
+{
+    if (oid.algo != HashAlgorithm::SHA1 && oid.algo != HashAlgorithm::SHA256)
+        throw BadStorePath("Git source paths require a SHA-1 or SHA-256 object ID");
+    return StorePath(GitTag{}, oid.to_string(HashFormat::Base16, false));
+}
+
+bool StorePath::isGitBaseName(std::string_view baseName) noexcept
+{
+    return (baseName.size() == 40 || baseName.size() == 64)
+           && std::ranges::all_of(baseName, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+StorePath StorePath::parseGitBaseName(std::string_view baseName)
+{
+    if (!isGitBaseName(baseName))
+        throw BadStorePath("'%s' is not a Git source path: expected a full lowercase hex object ID", baseName);
+    return StorePath(GitTag{}, std::string(baseName));
+}
+
+StorePath StorePath::fromBaseName(std::string_view baseName)
+{
+    // Unambiguous: a store base name has '-' at index HashLen; a Git one is all hex.
+    return isGitBaseName(baseName) ? parseGitBaseName(baseName) : StorePath(baseName);
+}
+
 bool StorePath::isDerivation() const noexcept
 {
     return hasSuffix(name(), drvExtension);
@@ -85,7 +119,7 @@ using namespace nix;
 
 StorePath adl_serializer<StorePath>::from_json(const json & json)
 {
-    return StorePath{getString(json)};
+    return StorePath::fromBaseName(getString(json));
 }
 
 void adl_serializer<StorePath>::to_json(json & json, const StorePath & storePath)

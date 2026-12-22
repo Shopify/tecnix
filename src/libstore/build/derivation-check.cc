@@ -65,7 +65,7 @@ void checkOutputs(
         /* Compute the closure and closure size of some output. This
            is slightly tricky because some of its references (namely
            other outputs) may not be valid yet. */
-        auto getClosure = [&](const StorePath & path) {
+        auto getClosure = [&](const StorePath & path, bool requireSize = false) {
             uint64_t closureSize = 0;
             StorePathSet pathsDone;
             std::queue<StorePath> pathsLeft;
@@ -79,11 +79,15 @@ void checkOutputs(
 
                 auto i = outputsByPath.find(path);
                 if (i != outputsByPath.end()) {
+                    if (requireSize)
+                        i->second.requireNarHash();
                     closureSize += i->second.narSize;
                     for (auto & ref : i->second.references)
                         pathsLeft.push(ref);
                 } else {
                     auto info = store.queryPathInfo(path);
+                    if (requireSize)
+                        info->requireNarHash();
                     closureSize += info->narSize;
                     for (auto & ref : info->references)
                         pathsLeft.push(ref);
@@ -94,6 +98,8 @@ void checkOutputs(
         };
 
         auto applyChecks = [&](const DerivationOptions<StorePath>::OutputChecks & checks) {
+            if (checks.maxSize)
+                info.requireNarHash();
             if (checks.maxSize && info.narSize > *checks.maxSize)
                 throw BuildError(
                     BuildResult::Failure::OutputRejected,
@@ -103,7 +109,7 @@ void checkOutputs(
                     *checks.maxSize);
 
             if (checks.maxClosureSize) {
-                uint64_t closureSize = getClosure(info.path).second;
+                uint64_t closureSize = getClosure(info.path, true).second;
                 if (closureSize > *checks.maxClosureSize)
                     throw BuildError(
                         BuildResult::Failure::OutputRejected,

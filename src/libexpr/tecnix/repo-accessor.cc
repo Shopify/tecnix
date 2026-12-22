@@ -8,6 +8,7 @@
  */
 
 #include "eval-data.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
@@ -16,10 +17,16 @@
 #include "nix/store/store-api.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
+#include "nix/util/file-descriptor.hh"
+#include "nix/util/git.hh"
 #include "nix/util/hash.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
+#include "nix/util/mounted-source-accessor.hh"
+#include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/strings.hh"
+#include "nix/util/sync.hh"
 #include "nix/util/util.hh"
 
 #include <nlohmann/json.hpp>
@@ -28,8 +35,16 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include <algorithm>
+#ifndef _WIN32
+#  include <fcntl.h>
+#  include <signal.h>
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 #include <cerrno>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -46,6 +61,11 @@
 namespace nix {
 
 static EvalState::TecnixEvalData * tecnixData(EvalState & state)
+{
+    return &state.tecnixEvalData();
+}
+
+static const EvalState::TecnixEvalData * tecnixData(const EvalState & state)
 {
     return &state.tecnixEvalData();
 }
@@ -167,6 +187,100 @@ static std::string gitFingerprintWithMode(const Hash & oid, uint32_t mode)
  * is load-bearing for Tecnix source-closure validity, so callers that can
  * tolerate an unknown dirty state must catch explicitly.
  */
+/**
+ * Resolve the raw object ID of `path` at `commit` with the configured resolver.
+ * The resolver is trusted: Tecnix only validates the encoding, never the bytes.
+ */
+static Hash runGitSourceObjectResolver(
+    const std::string & program, const std::string & commit, const CanonPath & path, const std::string & cwd)
+{
+    StringMap environment = getEnv();
+    for (auto name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"})
+        environment.erase(name);
+    std::string arg = std::string(path.rel());
+    StringSink output;
+#ifndef _WIN32
+    /* posix_spawn, not runProgram: with a custom environment runProgram
+       must fork() rather than vfork(), and fork() copies the page tables of
+       an evaluator that is often several GB, once per resolved path. That
+       made each call cost tens of milliseconds of system time and stalled
+       the other evaluator threads. posix_spawn takes the environment as an
+       argument (glibc spawns with CLONE_VM | CLONE_VFORK). */
+    std::vector<std::string> envStrings;
+    for (auto & [name, value] : environment)
+        envStrings.push_back(name + "=" + value);
+    std::vector<char *> envp;
+    for (auto & e : envStrings)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    std::string programArg = program, commitArg = commit;
+    std::vector<char *> argv{programArg.data(), commitArg.data(), arg.data(), nullptr};
+
+    Pipe out;
+    out.create(); // Close-on-exec: concurrent spawns never inherit it.
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions))
+        throw SysError("initializing spawn actions for git-source-object-resolver");
+    Finally freeActions([&] { posix_spawn_file_actions_destroy(&actions); });
+    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        || posix_spawn_file_actions_adddup2(&actions, out.writeSide.get(), STDOUT_FILENO)
+        || posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str()))
+        throw SysError("preparing spawn actions for git-source-object-resolver");
+    pid_t pid;
+    if (int err = posix_spawn(&pid, program.c_str(), &actions, nullptr, argv.data(), envp.data()))
+        throw SysError(err, "running git-source-object-resolver '%s'", program);
+    out.writeSide.close();
+    try {
+        drainFD(out.readSide.get(), output);
+    } catch (...) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
+            ;
+        throw;
+    }
+    int status;
+    while (waitpid(pid, &status, 0) == -1)
+        if (errno != EINTR)
+            throw SysError("waiting for git-source-object-resolver '%s'", program);
+    if (!statusOk(status))
+        throw Error(
+            "git-source-object-resolver '%s' failed for '%s' at %s: %s", program, path, commit, statusToString(status));
+#else
+    OsStringMap osEnvironment;
+    for (auto & [name, value] : environment)
+        osEnvironment.emplace(name, value);
+    try {
+        runProgram2({
+            .program = program,
+            .lookupPath = false,
+            .args = {commit, arg},
+            .chdir = cwd,
+            .environment = std::move(osEnvironment),
+            .input = std::string{},
+            .standardOut = &output,
+        });
+    } catch (ExecError & e) {
+        throw Error(
+            "git-source-object-resolver '%s' failed for '%s' at %s: %s",
+            program,
+            path,
+            commit,
+            statusToString(e.status));
+    }
+#endif
+    std::string_view oid = output.s;
+    if (oid.ends_with('\n'))
+        oid.remove_suffix(1);
+    auto valid = (oid.size() == 40 || oid.size() == 64)
+                 && std::ranges::all_of(oid, [](char c) { return std::isdigit(c) || (c >= 'a' && c <= 'f'); });
+    if (!valid)
+        throw Error(
+            "git-source-object-resolver '%s' returned an invalid object ID for '%s'; expected one full lowercase SHA-1 or SHA-256 ID",
+            program,
+            path);
+    return Hash::parseNonSRIUnprefixed(oid, oid.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256);
+}
+
 static std::vector<std::string> gitStatusDirtyPaths(const std::string & checkoutPath)
 {
     StringMap gitEnvironment = getEnv();
@@ -219,10 +333,32 @@ struct TecnixSourceAccessor : SourceAccessor
      * without materializing a std::string per read/stat. */
     using DirtyPathSet = boost::unordered_flat_set<std::string, StringViewHash, std::equal_to<>>;
 
+    using SourceAccessor::readFile;
+
     ref<SourceAccessor> clean, disk;
     std::optional<GitCleanFingerprints> git;
     std::string repoPrefix;
     DirtyPathSet dirtyFiles, dirtyDirs;
+    /** Git-source-imports identity source; empty outside that mode. */
+    std::function<GitObjectSource(const CanonPath &)> resolveGitObject;
+    /**
+     * Writes snapshot objects (dirty bytes as blobs, rebuilt trees) where the
+     * Git source provider can serve them. Set in Git-source mode, where a
+     * failed write is an error, never an ordinary import; empty otherwise,
+     * where dirty paths have no Git identity.
+     */
+    std::function<void(bool isTree, const Hash & oid, std::string_view body)> writeGitObject;
+    std::function<void()> flushGitObjects;
+    HashAlgorithm objectAlgo = HashAlgorithm::SHA1;
+    /** Checkout or Worldtree revision root, for `git-source-roots` matching. */
+    std::optional<std::filesystem::path> location;
+
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        if (!location)
+            return std::nullopt;
+        return path.isRoot() ? *location : *location / std::string(path.rel());
+    }
 
     TecnixSourceAccessor(
         ref<SourceAccessor> clean,
@@ -341,6 +477,106 @@ struct TecnixSourceAccessor : SourceAccessor
     std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
     {
         return (isDirty(path) ? disk : clean)->getPhysicalPath(path);
+    }
+
+    /** `path` is dirty, below a dirty file, or has dirty descendants. */
+    bool dirtyAffects(const CanonPath & path) const
+    {
+        if (dirtyDirs.contains(path.rel()))
+            return true;
+        for (auto ancestor = path;; ancestor.pop()) {
+            if (dirtyFiles.contains(ancestor.rel()))
+                return true;
+            if (ancestor.isRoot())
+                return false;
+        }
+    }
+
+    std::optional<Hash> cleanIdentity(const CanonPath & path)
+    {
+        if (resolveGitObject)
+            return resolveGitObject(path).oid;
+        if (auto source = clean->getGitObject(path))
+            return source->oid;
+        return std::nullopt;
+    }
+
+    /**
+     * The Git object of what this accessor shows at `path` (clean tree plus
+     * dirty overlay). Dirty bytes become blobs and affected directories are
+     * rebuilt; clean subtrees keep their committed IDs. Directories that end
+     * up empty are dropped, as Git has no empty trees.
+     */
+    std::optional<Hash> snapshot(const CanonPath & path, const ExperimentalFeatureSettings & xp)
+    {
+        if (!dirtyAffects(path))
+            return cleanIdentity(path);
+        auto st = maybeLstat(path);
+        if (!st)
+            return std::nullopt; // Deleted.
+        if (st->type == tDirectory) {
+            git::Tree tree;
+            for (auto & [name, _] : readDirectory(path)) {
+                auto child = path / name;
+                auto childSt = maybeLstat(child);
+                if (!childSt)
+                    continue;
+                auto oid = snapshot(child, xp);
+                if (!oid)
+                    return std::nullopt;
+                if (childSt->type == tDirectory) {
+                    if (*oid == emptyTree(xp))
+                        continue;
+                    tree.insert_or_assign(name + "/", git::TreeEntry{.mode = git::Mode::Directory, .hash = *oid});
+                } else
+                    tree.insert_or_assign(
+                        name,
+                        git::TreeEntry{
+                            .mode = childSt->type == tSymlink ? git::Mode::Symlink
+                                    : childSt->isExecutable   ? git::Mode::Executable
+                                                              : git::Mode::Regular,
+                            .hash = *oid});
+            }
+            StringSink object;
+            git::dumpTree(tree, object, xp);
+            auto oid = hashString(objectAlgo, object.s);
+            writeGitObject(true, oid, std::string_view(object.s).substr(object.s.find('\0') + 1));
+            return oid;
+        }
+        auto bytes = st->type == tSymlink ? readLink(path) : readFile(path);
+        HashSink sink(objectAlgo);
+        sink(fmt("blob %d", bytes.size()));
+        sink(std::string_view("\0", 1));
+        sink(bytes);
+        auto oid = sink.finish().hash;
+        writeGitObject(false, oid, bytes);
+        return oid;
+    }
+
+    Hash emptyTree(const ExperimentalFeatureSettings & xp)
+    {
+        StringSink object;
+        git::dumpTree({}, object, xp);
+        return hashString(objectAlgo, object.s);
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        trackAccess(path);
+        if (!dirtyAffects(path)) {
+            auto oid = cleanIdentity(path);
+            return oid ? std::optional<GitObjectSource>(GitObjectSource{.oid = *oid}) : std::nullopt;
+        }
+        if (!writeGitObject)
+            return std::nullopt;
+        ExperimentalFeatureSettings xp;
+        xp.experimentalFeatures = {Xp::GitHashing};
+        auto oid = snapshot(path, xp);
+        if (flushGitObjects)
+            flushGitObjects();
+        if (!oid)
+            return std::nullopt;
+        return GitObjectSource{.oid = *oid, .origin = GitObjectSource::Origin::Snapshot};
     }
 
     /** The fingerprint of `path` in the clean tree, before the dirty overlay. */
@@ -623,6 +859,37 @@ struct WorldtreeFuseSourceAccessor : SourceAccessor
         return std::nullopt;
     }
 
+    /**
+     * Raw Git identity read from the projection's xattrs: one getxattr, no
+     * process. nullopt where the view carries none — synthesized zone
+     * ancestors, zones not projected, symlinks (getxattr would follow them)
+     * and files served without a blob oid — so callers fall back to the
+     * git-source-object-resolver.
+     */
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        auto z = resolveZone(key(path));
+        if (!z)
+            return std::nullopt;
+        auto physical = revisionRoot / z->zoneId;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(physical, ec))
+            return std::nullopt;
+        auto st = zoneAccessor(*z)->maybeLstat(zoneRelPath(*z));
+        if (!st)
+            return std::nullopt;
+        if (!z->rel.empty())
+            physical /= z->rel;
+        std::optional<Hash> oid;
+        if (st->type == tDirectory)
+            oid = tecnixReadWorldtreeOidXattr(physical, TECNIX_WORLDTREE_TREE_OID_XATTR);
+        else if (st->type == tRegular)
+            oid = tecnixReadWorldtreeOidXattr(physical, TECNIX_WORLDTREE_BLOB_OID_XATTR);
+        if (!oid)
+            return std::nullopt;
+        return GitObjectSource{.oid = *oid};
+    }
+
     /** Git blob fingerprint hashed from content; a blob oid is a pure
      * function of the bytes, so this reproduces what libgit2 reports. */
     std::string hashBlobFingerprint(const InZone & z, const Stat & st)
@@ -713,6 +980,10 @@ struct WorldtreeFuseSourceAccessor : SourceAccessor
 ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
 {
     std::call_once(tecnixData(state)->tecnixRepoAccessorFlag, [&state]() {
+        auto resolver = state.fetchSettings.gitSourceObjectResolver.get();
+        if (state.fetchSettings.gitSourceImports
+            && (resolver.empty() || !std::filesystem::path(resolver).is_absolute()))
+            throw Error("git-source-imports requires an absolute git-source-object-resolver executable");
         auto & sha = requireTectonixGitSha(state);
         auto commitHash = Hash::parseNonSRIUnprefixed(sha, HashAlgorithm::SHA1);
 
@@ -763,10 +1034,68 @@ ref<SourceAccessor> getTecnixRepoAccessor(EvalState & state)
             tecnixData(state)->tecnixRepoAccessor = make_ref<TecnixSourceAccessor>(
                 cleanAccessor, cleanAccessor, gitFingerprints, "", TecnixSourceAccessor::DirtyPathSet{});
         }
+        if (state.fetchSettings.gitSourceImports) {
+            // Identities are immutable for the pinned commit; cache per path.
+            // Callers still pass dirty checks and access recording every time.
+            auto cwd = isTectonixSourceAvailable(state) ? state.settings.tectonixCheckoutPath.get() : std::string("/");
+            auto cache = std::make_shared<Sync<std::map<std::string, Hash, std::less<>>>>();
+            auto & accessor = dynamic_cast<TecnixSourceAccessor &>(**tecnixData(state)->tecnixRepoAccessor);
+            if (isTectonixSourceAvailable(state))
+                accessor.location = std::filesystem::path(state.settings.tectonixCheckoutPath.get());
+            else if (!state.settings.tectonixWorldtreeSocket.get().empty())
+                accessor.location = tecnixWorldtreeRevisionRoot(state.settings);
+            // A Worldtree revision view carries each object's ID as an xattr;
+            // read it directly and spawn the resolver only where it does not.
+            std::shared_ptr<SourceAccessor> worldtreeView;
+            if (!state.settings.tectonixWorldtreeSocket.get().empty())
+                worldtreeView = cleanAccessor.get_ptr();
+            accessor.objectAlgo = commitHash.algo;
+            if (auto upload = getWorldtreeObjectWriter(state)) {
+                // Worldtree workspace: snapshots go into Worldtree's local object
+                // store (scoped.upload_blob/upload_tree), served by `tecnix/objects`.
+                accessor.writeGitObject = [upload](bool isTree, const Hash & oid, std::string_view body) {
+                    if (upload(isTree, body) != oid)
+                        throw Error("snapshot object '%s' hashes differently in Worldtree", oid.gitRev());
+                };
+            } else if (state.settings.tectonixWorldtreeSocket.get().empty()) {
+                // Plain checkout: snapshots go into the repository (like `git
+                // add`: no ref or index change), where the materializer reads.
+                // Worldtree workspaces get them from Worldtree's `snapshot`.
+                auto repo = getWorldRepo(state);
+                auto lock = std::make_shared<std::mutex>(); // Parallel evaluation; libgit2's mempack is not.
+                accessor.writeGitObject = [repo, lock](bool isTree, const Hash & oid, std::string_view body) {
+                    std::lock_guard guard(*lock);
+                    if ((isTree ? repo->writeTree(body) : repo->writeBlob(body)) != oid)
+                        throw Error("snapshot object '%s' hashes differently in the repository", oid.gitRev());
+                };
+                accessor.flushGitObjects = [repo, lock]() {
+                    std::lock_guard guard(*lock);
+                    repo->flush();
+                };
+            }
+            accessor.resolveGitObject = [resolver, sha, cwd, cache, worldtreeView](const CanonPath & path) {
+                if (auto hit = get(*cache->lock(), path.rel()))
+                    return GitObjectSource{.oid = *hit};
+                std::optional<Hash> fromView;
+                if (worldtreeView)
+                    if (auto source = worldtreeView->getGitObject(path))
+                        fromView = source->oid;
+                auto oid = fromView ? *fromView : runGitSourceObjectResolver(resolver, sha, path, cwd);
+                cache->lock()->insert_or_assign(std::string(path.rel()), oid);
+                return GitObjectSource{.oid = oid};
+            };
+        }
 
         debug("created Tecnix repo-wide accessor");
     });
     return *tecnixData(state)->tecnixRepoAccessor;
+}
+
+std::string readTecnixManifestUnrecorded(EvalState & state)
+{
+    // getTecnixRepoAccessor always builds a TecnixSourceAccessor.
+    auto & accessor = static_cast<TecnixSourceAccessor &>(*getTecnixRepoAccessor(state));
+    return accessor.readFileUnrecorded(CanonPath(".meta/manifest.json"));
 }
 
 const nlohmann::json & getTecnixManifestJson(EvalState & state)
@@ -785,6 +1114,121 @@ const nlohmann::json & getTecnixManifestJson(EvalState & state)
     return *tecnixData(state)->tecnixManifestJson;
 }
 
+/**
+ * Map ordinary absolute/relative checkout literals through the same accessor
+ * as Tecnix builtin paths. Constructed before EvalState initialization finishes,
+ * so repository access must stay lazy. Access control wraps this accessor, not
+ * vice versa; mapping a path must not grant permission to read it.
+ */
+struct GitSourceRootAccessor : ForwardingSourceAccessor
+{
+    EvalState & state;
+    SharedSync<std::map<std::string, std::vector<CanonPath>>> checkoutRoots;
+
+    GitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next)
+        : ForwardingSourceAccessor(next)
+        , state(state)
+    {
+    }
+
+    SourcePath resolve(const CanonPath & path)
+    {
+        auto & checkout = state.settings.tectonixCheckoutPath.get();
+        if (!checkout.empty()) {
+            std::optional<CanonPath> relative;
+            {
+                auto roots = checkoutRoots.lock();
+                auto [entry, inserted] = roots->try_emplace(checkout);
+                if (inserted) {
+                    entry->second.emplace_back(absPath(checkout).string());
+                    // Symlink resolution can canonicalize a checkout ancestor
+                    // (e.g. /var -> /private/var). Keep that spelling mapped to
+                    // Git too, instead of silently reading the dirty disk view.
+                    std::error_code ec;
+                    auto canonical = std::filesystem::weakly_canonical(checkout, ec);
+                    if (!ec)
+                        entry->second.emplace_back(canonical.string());
+                }
+                for (auto & root : entry->second)
+                    if (path.isWithin(root)) {
+                        relative = path.removePrefix(root);
+                        break;
+                    }
+            }
+            if (relative)
+                return {getTecnixRepoAccessor(state), *relative};
+        }
+        return {next, path};
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        auto source = resolve(path);
+        source.accessor->readFile(source.path, sink, sizeCallback);
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        return resolve(path).maybeLstat();
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        return resolve(path).readDirectory();
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        return resolve(path).readLink();
+    }
+
+    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
+    {
+        return resolve(path).getPhysicalPath();
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getGitObject(source.path);
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getFingerprint(source.path);
+    }
+
+    bool tracksEvalAccesses(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->tracksEvalAccesses(source.path);
+    }
+
+    void recordEvalAccess(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        source.accessor->recordEvalAccess(source.path);
+    }
+
+    std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        return source.accessor->getProvenance(source.path);
+    }
+
+    void invalidateCache(const CanonPath & path) override
+    {
+        auto source = resolve(path);
+        source.accessor->invalidateCache(source.path);
+    }
+};
+
+ref<SourceAccessor> makeGitSourceRootAccessor(EvalState & state, ref<SourceAccessor> next)
+{
+    return make_ref<GitSourceRootAccessor>(state, next);
+}
+
 StorePath mountTecnixRepoAccessor(EvalState & state)
 {
     std::call_once(tecnixData(state)->tecnixRepoMountFlag, [&state]() {
@@ -801,6 +1245,25 @@ StorePath mountTecnixRepoAccessor(EvalState & state)
 std::string resolveCheckoutHeadRev(const std::string & checkoutPath)
 {
     return GitRepo::openRepo(checkoutPath, {})->resolveRef("HEAD").gitRev();
+}
+
+std::optional<CanonPath> getTecnixRepoRelPath(EvalState & state, const SourcePath & path)
+{
+    auto repo = getTecnixRepoAccessor(state);
+    if (&*path.accessor == &*repo)
+        return path.path;
+    if (auto mount = tecnixData(state)->tecnixRepoMountStorePath) {
+        auto root = CanonPath(state.store->printStorePath(*mount));
+        if (path.path.isWithin(root))
+            return path.path.removePrefix(root);
+    }
+    auto & checkout = state.settings.tectonixCheckoutPath.get();
+    if (!checkout.empty() && path.accessor == state.rootFS) {
+        auto root = CanonPath(absPath(std::filesystem::path(checkout)).string());
+        if (path.path.isWithin(root))
+            return path.path.removePrefix(root);
+    }
+    return std::nullopt;
 }
 
 std::string getTecnixRepoPath(EvalState & state, std::string_view repoRelPath)

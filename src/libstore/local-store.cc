@@ -122,6 +122,19 @@ LocalStore::LocalStore(ref<const Config> config)
     : Store{*config}
     , LocalFSStore{*config}
     , config{config}
+    , gitSourceMaterializer([]() -> std::optional<GitSourceMaterializer> {
+        if (gitSourceMaterializerSettings.program.get().empty()
+            && gitSourceMaterializerSettings.cleanupProgram.get().empty())
+            return std::nullopt;
+        experimentalFeatureSettings.require(Xp::GitSourceImports, "the 'git-source-materializer' setting");
+        return GitSourceMaterializer(gitSourceMaterializerSettings);
+    }())
+    , gitSourceExternal(
+          gitSourceMaterializerSettings.external.get() || !gitSourceMaterializerSettings.worldtree.get().empty())
+    , gitSourceWorldtree(gitSourceMaterializerSettings.worldtree.get())
+    , gitSourceMaterializerFetches(gitSourceMaterializerSettings.fetches.get())
+    , gitSourceLocal(
+          experimentalFeatureSettings.isEnabled(Xp::GitSourceImports) && !gitSourceMaterializer && !gitSourceExternal)
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -129,6 +142,7 @@ LocalStore::LocalStore(ref<const Config> config)
     , schemaPath(dbDir / "schema")
     , tempRootsDir(config->stateDir.get() / "temproots")
     , fnTempRoots(tempRootsDir / std::to_string(getpid()))
+    , gitSourceStateDir(config->stateDir.get() / "git-source-materializations")
     , activeBuildsDir(config->stateDir.get() / "active-builds")
 {
     auto state(_state->lock());
@@ -151,6 +165,20 @@ LocalStore::LocalStore(ref<const Config> config)
     const auto & gcSettings = localSettings.getGCSettings();
     createDirs(gcRootsDir);
     createDirs(activeBuildsDir);
+    if (gitSourceExternal)
+        experimentalFeatureSettings.require(
+            Xp::GitSourceImports,
+            gitSourceWorldtree.empty() ? "the 'git-source-dir-external' setting"
+                                       : "the 'git-source-worldtree' setting");
+    if (gitSourceMaterializerFetches && !gitSourceMaterializer)
+        throw Error("git-source-materializer-fetches requires git-source-materializer and git-source-cleanup");
+    if ((gitSourceMaterializer || gitSourceExternal || gitSourceLocal) && !config->readOnly) {
+        if (!gitSourceWorldtree.empty())
+            linkGitSourceDirToWorldtree();
+        else
+            createDirs(getRealGitSourceDir());
+        createDirs(config->stateDir.get() / "git-source-locks");
+    }
 
     for (auto & perUserDir : {profilesDir / "per-user", gcRootsDir / "per-user"}) {
         createDirs(perUserDir);
@@ -407,6 +435,21 @@ AutoCloseFD LocalStore::openGCLock()
 
 void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath)
 {
+    auto name = path.filename().string();
+    auto storePath = StorePath::isGitBaseName(name) && path.parent_path() == getRealGitSourceDir()
+                         ? std::optional(StorePath::parseGitBaseName(name))
+                         : maybeParseStorePath(storeDir + "/" + name);
+    if (storePath && storePath->isGit() && !hasGitSourceMarker(*storePath))
+        throw Error("refusing to delete unmanaged Git source path '%s'", path.string());
+    if (storePath && hasGitSourceMarker(*storePath)) {
+        if (path != toRealPath(*storePath))
+            throw Error("refusing Git source cleanup outside its store destination");
+        PathLocks lock({storePath->isGit() ? gitSourceLock(*storePath) : path});
+        cleanupGitSource(*storePath);
+        lock.setDeletion(true);
+        bytesFreed = 0; // Unknown; never traverse the source to account for bytes.
+        return;
+    }
     try {
         deletePath(path, bytesFreed);
     } catch (SystemError & e) {
@@ -691,7 +734,7 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
 
     auto query = state.stmts->RegisterValidPath.use()
                      .apply(printStorePath(info.path))
-                     .apply(info.narHash.to_string(HashFormat::Base16, true))
+                     .apply(info.databaseHash())
                      .apply(info.registrationTime == 0 ? time(nullptr) : info.registrationTime)
                      .apply(info.deriver ? printStorePath(*info.deriver) : "", (bool) info.deriver)
                      .apply(info.narSize, info.narSize != 0)
@@ -753,14 +796,8 @@ std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & s
 
     auto id = useQueryPathInfo.getInt(0);
 
-    auto narHash = Hash::dummy;
-    try {
-        narHash = Hash::parseAnyPrefixed(useQueryPathInfo.getStr(1));
-    } catch (BadHash & e) {
-        throw Error("invalid-path entry for '%s': %s", printStorePath(path), e.what());
-    }
-
-    auto info = std::make_shared<ValidPathInfo>(path, UnkeyedValidPathInfo(*this, narHash));
+    auto encodedHash = useQueryPathInfo.getStr(1);
+    auto info = std::make_shared<ValidPathInfo>(path, UnkeyedValidPathInfo(*this, std::nullopt));
 
     info->id = id;
 
@@ -795,6 +832,17 @@ std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & s
             info->provenance = Provenance::from_json_str(prov);
     }
 
+    try {
+        info->setDatabaseHash(encodedHash);
+        if (!info->narHash) {
+            if (!useQueryPathInfo.isNull(4))
+                throw Error("Git-only source row must have NULL narSize");
+            info->validateGitSource(*this);
+        }
+    } catch (Error & e) {
+        e.addTrace({}, "while reading ValidPaths entry for '%s'", printStorePath(path));
+        throw;
+    }
     return info;
 }
 
@@ -803,7 +851,7 @@ void LocalStore::updatePathInfo(State & state, const ValidPathInfo & info)
 {
     state.stmts->UpdatePathInfo.use()
         .apply(info.narSize, info.narSize != 0)
-        .apply(info.narHash.to_string(HashFormat::Base16, true))
+        .apply(info.databaseHash())
         .apply(info.ultimate ? 1 : 0, info.ultimate)
         .apply(concatStringsSep(" ", Signature::toStrings(info.sigs)), !info.sigs.empty())
         .apply(renderContentAddress(info.ca), (bool) info.ca)
@@ -928,7 +976,8 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
        be fsync-ed.  So some may want to fsync them before registering
        the validity, at the expense of some speed of the path
        registering operation. */
-    if (config->getLocalSettings().syncBeforeRegistering)
+    if (config->getLocalSettings().syncBeforeRegistering
+        && std::any_of(infos.begin(), infos.end(), [](const auto & entry) { return entry.second.narHash.has_value(); }))
         sync();
 #endif
 
@@ -939,10 +988,17 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         StorePathSet paths;
 
         for (auto & [_, i] : infos) {
-            assert(i.narHash.algo == HashAlgorithm::SHA256);
-            if (isValidPath_(*state, i.path))
-                updatePathInfo(*state, i);
+            if (i.narHash && i.path.isGit())
+                throw Error("Git source path '%s' cannot carry NAR metadata", printStorePath(i.path));
+            if (i.narHash)
+                assert(i.narHash->algo == HashAlgorithm::SHA256);
             else
+                i.validateGitSource(*this);
+            if (isValidPath_(*state, i.path)) {
+                if (!i.narHash && queryPathInfoInternal(*state, i.path)->narHash)
+                    throw Error("refusing to discard existing NAR metadata for '%s'", printStorePath(i.path));
+                updatePathInfo(*state, i);
+            } else
                 addValidPath(*state, i);
             paths.insert(i.path);
         }
@@ -1029,10 +1085,13 @@ static bool existsAndIsOwnedBySelf(const std::filesystem::path & path)
 
 void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair)
 {
+    info.requireNarHash();
     const LocalSettings & localSettings = config->getLocalSettings();
 
     auto realPath = toRealPath(info.path);
 
+    if (info.path.isGit() || hasGitSourceMarker(info.path))
+        throw Unsupported("cannot overwrite helper-owned Git source through NAR ingestion");
     // TODO: make repair more safe: write to a temporary location first before renaming/deleting.
     deletePath(realPath);
 
@@ -1061,7 +1120,7 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
         throw Error(
             "hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
             printStorePath(info.path),
-            info.narHash.to_string(HashFormat::SRI, true),
+            info.requireNarHash().to_string(HashFormat::SRI, true),
             hashResult.hash.to_string(HashFormat::SRI, true));
 
     if (info.ca) {
@@ -1112,6 +1171,7 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
 
 void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    info.requireNarHash();
     if (checkSigs && pathInfoIsUntrusted(info))
         throw Error("cannot add path '%s' because it lacks a signature by a trusted key", printStorePath(info.path));
 
@@ -1148,6 +1208,8 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
 void LocalStore::addMultipleToStore(
     PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     /* Atomic because it's decremented from the worker threads below
        (when a download is skipped). */
     std::atomic<uint64_t> bytesExpected{0};
@@ -1217,6 +1279,8 @@ void LocalStore::addMultipleToStore(
             continue;
         }
 
+        if (info.path.isGit() || hasGitSourceMarker(info.path))
+            throw Unsupported("cannot reuse or overwrite helper-owned Git source through NAR ingestion");
         info.ultimate = false;
         toWrite.push_back(item);
     }
@@ -1405,6 +1469,8 @@ StorePath LocalStore::addToStoreFromDump(
 
         /* The path may have been created by another process in the meantime, so check again. */
         if (repair || !isValidPathUncached(dstPath)) {
+            if (hasGitSourceMarker(dstPath))
+                throw Unsupported("cannot overwrite helper-owned Git source through native source ingestion");
 
             deletePath(realPath);
 
@@ -1554,7 +1620,24 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                 /* Check the content hash (optionally - slow). */
                 printMsg(lvlTalkative, "checking contents of '%s'", printStorePath(i));
 
-                auto hashSink = HashSink(info->narHash.algo);
+                if (i.isGit()) {
+                    // Its Git object ID is its content hash. A repair asks
+                    // its provider, which checks an object it cannot write.
+                    auto current = computeGitSourceHash(i);
+                    if (current != info->requireGitSourceHash()) {
+                        printError(
+                            "Git source path '%s' was modified! it holds Git object '%s'",
+                            printStorePath(i),
+                            current.gitRev());
+                        if (repair)
+                            repairPath(i);
+                        else
+                            errors = true;
+                    }
+                    continue;
+                }
+
+                auto hashSink = HashSink(info->requireNarHash().algo);
 
                 dumpPath(toRealPath(i), hashSink);
                 auto current = hashSink.finish();
@@ -1563,7 +1646,7 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
                     printError(
                         "path '%s' was modified! expected hash '%s', got '%s'",
                         printStorePath(i),
-                        info->narHash.to_string(HashFormat::Nix32, true),
+                        info->requireNarHash().to_string(HashFormat::Nix32, true),
                         current.hash.to_string(HashFormat::Nix32, true));
                     if (repair)
                         repairPath(i);
@@ -1631,7 +1714,13 @@ LocalStore::VerificationResult LocalStore::verifyAllValidPaths(RepairFlag repair
 
     StorePathSet done;
 
-    auto existsInStoreDir = [&](const StorePath & storePath) { return storePathsInStoreDir.count(storePath); };
+    auto existsInStoreDir = [&](const StorePath & storePath) {
+        // A Git source path is in the Git source directory, which may be its
+        // provider's lazy mount: look it up there.
+        if (storePath.isGit())
+            return GitSourceMaterializer::destinationExists(toRealPath(storePath));
+        return storePathsInStoreDir.count(storePath) > 0;
+    };
 
     bool errors = false;
     StorePathSet validPaths;

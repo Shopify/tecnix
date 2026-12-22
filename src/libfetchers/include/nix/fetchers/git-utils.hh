@@ -129,6 +129,22 @@ struct GitRepo
 
     virtual bool hasObject(const Hash & oid) = 0;
 
+    /**
+     * Write a tree object (its body, without the `tree <size>\0` header)
+     * into the object database; persisted by `flush()`. No ref or index
+     * changes. Returns its ID.
+     */
+    virtual Hash writeTree(std::string_view body)
+    {
+        throw Error("this Git repository does not support writing tree objects");
+    }
+
+    /** Like `writeTree`, for a blob (its bytes). */
+    virtual Hash writeBlob(std::string_view bytes)
+    {
+        throw Error("this Git repository does not support writing blob objects");
+    }
+
     /** Get the SHA of a subtree entry within a tree object */
     virtual Hash getSubtreeSha(const Hash & treeSha, const std::string & entryName) = 0;
 

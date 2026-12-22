@@ -80,6 +80,67 @@ struct Settings : public Config
           value.
           )"};
 
+    Setting<bool> gitSourceImports{
+        this,
+        false,
+        "git-source-imports",
+        R"(
+          Address source paths by existing raw Git tree/blob IDs instead of NAR
+          hashes. Requires the `git-source-imports` experimental feature (which
+          implies `git-hashing`). Without this setting, that feature still lets
+          the store hold and substitute Git source paths others produced, while
+          evaluation imports paths ordinarily. Dirty sources are
+          snapshotted into Git objects of their current bytes where the Git source
+          provider can serve them: the repository, or the Worldtree workspace.
+          Failing to write them there is an error, never an ordinary import, which
+          would make the same source a different derivation on another machine.
+          Filtered imports (`builtins.path` with
+          `filter`, `builtins.filterSource`), `sha256`, `recursive = false` and
+          NAR-hash requests are ordinary store paths.
+
+          Materialization requires a store with `addGitSource` support and a
+          trusted daemon-configured materializer; clients cannot supply a helper.
+          Object identities come only from `git-source-object-resolver`; no local
+          Git object database is required.
+        )"};
+
+    Setting<Strings> gitSourceRoots{
+        this,
+        {},
+        "git-source-roots",
+        R"(
+          Absolute directories whose sources `git-source-imports` addresses by
+          Git object ID (as `/nix/git/<oid>`). Required in that mode; there
+          is no default. A path is inside a root if its location (after resolving
+          symlinks) is within one: physical paths by path, Tecnix World paths by
+          their checkout or Worldtree view. Inside a root, plain imports are Git
+          objects (dirty ones snapshotted); filtered, `sha256`, flat and NAR-hash
+          requests are ordinary store paths. Everything outside the roots,
+          including all fetcher results, uses ordinary Nix imports.
+        )"};
+
+    Setting<std::string> gitSourceObjectResolver{
+        this,
+        "",
+        "git-source-object-resolver",
+        R"(
+          Absolute path of the executable that `git-source-imports` uses to
+          resolve source identities. Required in that mode. It is run directly as
+          `executable <commit> <path>`, where `path` is relative to the repository
+          root and empty for the root tree. Its cwd is the configured checkout, or
+          `/` when there is none, and stdin is empty. Git discovery variables
+          (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`) are
+          removed from its environment.
+
+          It must print exactly one full lowercase SHA-1 or SHA-256 blob or tree
+          ID, optionally followed by a newline, and fail for missing paths and
+          gitlinks. Tecnix trusts the result and never hashes the source. For
+          example, run `git rev-parse --verify --quiet "$1:$2"` in the checkout
+          and refuse IDs whose `git cat-file -t` is not `blob` or `tree`. A
+          worldtree checkout's `git` answers both without a local object
+          database.
+        )"};
+
     Setting<bool> allowDirty{this, true, "allow-dirty", "Whether to allow dirty Git/Mercurial trees."};
 
     Setting<bool> warnDirty{this, true, "warn-dirty", "Whether to warn about dirty Git/Mercurial trees."};

@@ -1,4 +1,5 @@
 #include "nix/store/store-api.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval.hh"
 #include "nix/util/mounted-source-accessor.hh"
 #include "nix/fetchers/fetch-to-store.hh"
@@ -30,9 +31,14 @@ StorePath EvalState::devirtualize(const StorePath & path, StringMap * rewrites)
             SourcePath{ref(mount)},
             settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
             path.name());
-        assert(storePath.name() == path.name());
-        if (rewrites)
-            rewrites->emplace(path.hashPart(), storePath.hashPart());
+        assert(storePath.isGit() || storePath.name() == path.name());
+        if (rewrites) {
+            if (storePath.isGit())
+                // Different directory and name: rewrite the whole printed path.
+                rewrites->emplace(store->printStorePath(path), store->printStorePath(storePath));
+            else
+                rewrites->emplace(path.hashPart(), storePath.hashPart());
+        }
         return storePath;
     } else
         return path;
@@ -80,9 +86,17 @@ StorePath EvalState::mountInput(
     bool requireLockable,
     bool forceNarHash)
 {
-    auto storePath = settings.lazyTrees
-                         ? StorePath::random(input.getName())
-                         : fetchToStore(fetchSettings, *store, accessor, FetchMode::Copy, input.getName());
+    auto storePath = settings.lazyTrees ? StorePath::random(input.getName())
+                                        : fetchToStore(
+                                              fetchSettings,
+                                              *store,
+                                              accessor,
+                                              FetchMode::Copy,
+                                              input.getName(),
+                                              ContentAddressMethod::Raw::NixArchive,
+                                              nullptr,
+                                              NoRepair,
+                                              /* Fetcher results always use ordinary NAR imports. */ false);
 
     allowPath(storePath); // FIXME: should just whitelist the entire virtual store
 
@@ -91,7 +105,7 @@ StorePath EvalState::mountInput(
     auto getNarHash = [&]() {
         if (!_narHash) {
             if (store->isValidPath(storePath))
-                _narHash = store->queryPathInfo(storePath)->narHash;
+                _narHash = store->queryPathInfo(storePath)->requireNarHash();
             else
                 _narHash = fetchToStore2(fetchSettings, *store, accessor, FetchMode::DryRun, input.getName()).second;
         }

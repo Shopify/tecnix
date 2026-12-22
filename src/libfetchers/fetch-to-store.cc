@@ -8,6 +8,12 @@
 #include <atomic>
 #include <chrono>
 #include <new>
+#include <filesystem>
+#include <optional>
+#include <vector>
+#ifndef _WIN32
+#  include <sys/stat.h>
+#endif
 
 namespace nix {
 
@@ -137,6 +143,172 @@ FetchToStoreThreadTotals getFetchToStoreThreadTotals()
     return fetchToStoreThreadTotals;
 }
 
+/** `path` is `root` or below it; both normalized, absolute, no trailing '/'. */
+static bool stringWithin(std::string_view path, std::string_view root)
+{
+    if (root == "/")
+        return path.starts_with('/');
+    return path.starts_with(root) && (path.size() == root.size() || path[root.size()] == '/');
+}
+
+/** Absolute, and already what `lexically_normal` would produce (minus a trailing '/'). */
+static bool isNormalAbsolute(std::string_view s)
+{
+    if (!s.starts_with('/'))
+        return false;
+    if (s == "/")
+        return true;
+    if (s.ends_with('/'))
+        return false;
+    for (size_t i = 0; i < s.size();) {
+        auto next = s.find('/', i + 1);
+        auto component = s.substr(i + 1, (next == std::string_view::npos ? s.size() : next) - i - 1);
+        if (component.empty() || component == "." || component == "..")
+            return false;
+        if (next == std::string_view::npos)
+            break;
+        i = next;
+    }
+    return true;
+}
+
+static std::string normalizeAbsolute(std::string_view s)
+{
+    auto normal = std::filesystem::path(s).lexically_normal().string();
+    while (normal.size() > 1 && normal.ends_with('/'))
+        normal.pop_back();
+    return normal;
+}
+
+namespace {
+
+/* isGitSourcePath runs for every path coerced to the store. Keep it to
+   string operations: canonicalize each root list once, and directories once
+   per process (evaluation treats the file system as a snapshot);
+   `weakly_canonical` stats every component, often on FUSE mounts. */
+struct CanonicalCache
+{
+    struct Root
+    {
+        std::string lexical;
+        std::optional<std::string> canonical;
+    };
+
+    boost::concurrent_flat_map<std::string, std::vector<Root>> roots;
+    boost::concurrent_flat_map<std::string, std::optional<std::string>> dirs;
+
+    std::optional<std::string> canonicalDir(const std::string & dir)
+    {
+        std::optional<std::optional<std::string>> found;
+        dirs.cvisit(dir, [&](auto & entry) { found = entry.second; });
+        if (found)
+            return *found;
+        std::error_code ec;
+        auto canonical = std::filesystem::weakly_canonical(dir, ec);
+        std::optional<std::string> result;
+        if (!ec)
+            result = normalizeAbsolute(canonical.string());
+        dirs.emplace(dir, result);
+        return result;
+    }
+
+    /* Same result as weakly_canonical(path) for a normalized absolute path:
+       the parent's canonical form plus the leaf, unless the leaf itself is a
+       symlink (one lstat). */
+    std::optional<std::string> canonical(const std::string & path)
+    {
+        if (path == "/")
+            return canonicalDir(path);
+        auto slash = path.rfind('/');
+        auto parent = slash == 0 ? std::string("/") : path.substr(0, slash);
+        auto leaf = std::string_view(path).substr(slash + 1);
+#ifndef _WIN32
+        struct stat st;
+        bool symlink = ::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+#else
+        std::error_code sec;
+        bool symlink = std::filesystem::is_symlink(std::filesystem::symlink_status(path, sec));
+#endif
+        if (symlink) {
+            std::error_code ec;
+            auto canonical = std::filesystem::weakly_canonical(path, ec);
+            return ec ? std::nullopt : std::optional{normalizeAbsolute(canonical.string())};
+        }
+        auto canonicalParent = canonicalDir(parent);
+        if (!canonicalParent)
+            return std::nullopt;
+        return (*canonicalParent == "/" ? std::string("/") : *canonicalParent + "/").append(leaf);
+    }
+
+    /* By value: concurrent_flat_map does not keep references stable. */
+    std::vector<Root> rootsFor(const Strings & rootStrings)
+    {
+        auto key = concatStringsSep("\x1f", rootStrings);
+        std::optional<std::vector<Root>> found;
+        roots.cvisit(key, [&](auto & entry) { found = entry.second; });
+        if (found)
+            return std::move(*found);
+        std::vector<Root> computed;
+        for (auto & r : rootStrings) {
+            if (!std::filesystem::path(r).is_absolute())
+                continue; // EvalState rejects relative roots; never match them.
+            auto lexical = normalizeAbsolute(r);
+            computed.push_back({lexical, canonicalDir(lexical)});
+        }
+        roots.emplace(key, computed);
+        return computed;
+    }
+};
+
+CanonicalCache & canonicalCache()
+{
+    static CanonicalCache cache;
+    return cache;
+}
+
+bool isGitSourceLocation(const fetchers::Settings & settings, std::string_view location)
+{
+    auto & cache = canonicalCache();
+    auto roots = cache.rootsFor(settings.gitSourceRoots.get());
+    auto normal = isNormalAbsolute(location) ? std::string(location) : normalizeAbsolute(location);
+    if (!normal.starts_with('/'))
+        return false;
+    // Lexically inside a root: no file system access needed.
+    for (auto & root : roots)
+        if (stringWithin(normal, root.lexical))
+            return true;
+    auto canonical = cache.canonical(normal);
+    if (!canonical)
+        return false;
+    for (auto & root : roots)
+        if (root.canonical && stringWithin(*canonical, *root.canonical))
+            return true;
+    return false;
+}
+
+/**
+ * Whether the Git object of `path` holds all that Nix copies of it. A blob ID
+ * has no mode: an executable on its own would lose its executable bit, and a
+ * symlink on its own would become a file holding its target. Those stay
+ * ordinary store paths; a tree keeps the modes of its entries. A missing path
+ * is the Git import's to report.
+ */
+bool gitObjectKeepsAll(const SourcePath & path)
+{
+    auto st = path.maybeLstat();
+    return !st || (st->type != SourceAccessor::tSymlink && !(st->type == SourceAccessor::tRegular && st->isExecutable));
+}
+
+} // namespace
+
+bool isGitSourcePath(const fetchers::Settings & settings, const SourcePath & path)
+{
+    if (!settings.gitSourceImports)
+        return false;
+    auto location = path.accessor->getSourceLocation(path.path);
+    return location && isGitSourceLocation(settings, location->native());
+}
+
 StorePath fetchToStore(
     const fetchers::Settings & settings,
     Store & store,
@@ -145,9 +317,39 @@ StorePath fetchToStore(
     std::string_view name,
     ContentAddressMethod method,
     PathFilter * filter,
-    RepairFlag repair)
+    RepairFlag repair,
+    bool allowGitSource)
 {
-    return fetchToStore2(settings, store, path, mode, name, method, filter, repair).first;
+    std::optional<std::string> location;
+    if (allowGitSource && settings.gitSourceImports)
+        if (auto l = path.accessor->getSourceLocation(path.path))
+            location = l->native();
+    if (location) {
+        // A Git source path used as a source again keeps its identity.
+        auto gitDir = store.gitSourceDir();
+        if (stringWithin(*location, gitDir))
+            if (auto existing = store.maybeParseStorePath(*location);
+                existing && existing->isGit() && store.isValidPath(*existing))
+                return *existing;
+    }
+    // A filter or flat ingestion asks for Nix semantics: an ordinary store
+    // path, inside `git-source-roots` too. Only plain recursive imports are
+    // Git objects, and only of what an object holds all of (`gitObjectKeepsAll`).
+    bool plainImport =
+        !filter && (method == ContentAddressMethod::Raw::NixArchive || method == ContentAddressMethod::Raw::Git);
+    if (location && plainImport && isGitSourceLocation(settings, *location) && gitObjectKeepsAll(path)) {
+        // Check before fingerprinting or consulting either legacy cache:
+        // fingerprints may hash dirty bytes, and cached NAR identities are
+        // not Git identities. getGitObject records semantic source access.
+        experimentalFeatureSettings.require(Xp::GitSourceImports);
+        auto source = path.accessor->getGitObject(path.path);
+        if (!source)
+            throw Error("source path '%s' has no raw Git object identity; refusing to hash or copy it", path);
+        if (mode == FetchMode::Copy)
+            return store.addGitSource(name, *source, repair);
+        return StorePath::fromGitObject(source->oid);
+    }
+    return fetchToStore2(settings, store, path, mode, name, method, filter, repair, allowGitSource).first;
 }
 
 std::pair<StorePath, Hash> fetchToStore2(
@@ -158,8 +360,14 @@ std::pair<StorePath, Hash> fetchToStore2(
     std::string_view name,
     ContentAddressMethod method,
     PathFilter * filter,
-    RepairFlag repair)
+    RepairFlag repair,
+    bool allowGitSource)
 {
+    // This API returns a NAR hash, so it is always an ordinary import, inside
+    // `git-source-roots` too: Git source dispatch lives in fetchToStore above,
+    // and an object ID is never returned in place of a NAR hash.
+    (void) allowGitSource;
+
     // Always call getFingerprint, even when a filter is present or the
     // in-memory srcToStore cache below may hit, so source accessors can
     // record the access: a cache hit absorbs the physical read, and skipping
@@ -263,7 +471,7 @@ std::pair<StorePath, Hash> fetchToStore2(
                       fetchToStoreThreadTotals.bytesIngested += info->narSize;
                   }
                   assert(info->references.empty());
-                  auto hash = method == ContentAddressMethod::Raw::NixArchive ? info->narHash : ({
+                  auto hash = method == ContentAddressMethod::Raw::NixArchive ? info->requireNarHash() : ({
                       if (!info->ca || info->ca->method != method)
                           throw Error("path '%s' lacks a CA field", store.printStorePath(storePath));
                       info->ca->hash;

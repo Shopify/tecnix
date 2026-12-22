@@ -40,6 +40,9 @@ struct StoreDirConfig
 
     std::string printStorePath(const StorePath & path) const;
 
+    /** Directory of Git source paths: the store directory's sibling `git`. */
+    std::string gitSourceDir() const;
+
     /**
      * Deprecated
      *

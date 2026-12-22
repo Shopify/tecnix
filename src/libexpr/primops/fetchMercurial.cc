@@ -1,4 +1,5 @@
 #include "nix/expr/primops.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/eval-settings.hh"
 #include "nix/store/store-api.hh"

@@ -39,6 +39,37 @@ MakeError(NotADirectory, SourceAccessorError);
 MakeError(NotARegularFile, SourceAccessorError);
 
 /**
+ * An existing tree or blob in a Git object database. The hash algorithm is
+ * carried by `oid`. Root blob mode is deliberately absent: executable files,
+ * ordinary files and symlinks with the same bytes have the same object ID.
+ * `gitDir` optionally names a local object database for in-process users. It
+ * is empty when the ID came from a resolver, is not part of content identity,
+ * and is never sent to a daemon.
+ */
+struct GitObjectSource
+{
+    std::filesystem::path gitDir;
+    Hash oid;
+
+    /**
+     * How `oid` came about, when it may be in no commit. Not part of identity;
+     * daemons record it so binary caches can describe how to reproduce it.
+     */
+    enum class Origin : uint8_t {
+        /** A committed tree or blob. */
+        Committed = 0,
+        /** `filterBase` filtered by the gitignore text `filterText`. */
+        Filtered = 1,
+        /** A snapshot of uncommitted files: reproducible from nothing in the trunk. */
+        Snapshot = 2,
+    } origin = Origin::Committed;
+    std::optional<Hash> filterBase;
+    std::string filterText;
+
+    bool operator==(const GitObjectSource &) const = default;
+};
+
+/**
  * A read-only filesystem abstraction. This is used by the Nix
  * evaluator and elsewhere for accessing sources in various
  * filesystem-like entities (such as the real filesystem, tarballs or
@@ -229,6 +260,31 @@ struct SourceAccessor : std::enable_shared_from_this<SourceAccessor>
     virtual std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path)
     {
         return {path, fingerprint};
+    }
+
+    /**
+     * Return an existing raw Git object for this path, without reading blobs,
+     * serializing a NAR or recursively hashing descendants. Like lstat(), this
+     * does not follow symlinks. A root blob intentionally loses its entry mode.
+     *
+     * nullopt means this accessor cannot certify raw Git identity. It must not
+     * be treated as permission to hash/copy a source in Git-only import mode.
+     * Dirty or filtered accessors must not return their underlying clean ID.
+     * Access-control checks and semantic dependency recording still apply.
+     */
+    /**
+     * Where `path` lives, for matching `git-source-roots`: the physical path
+     * by default. Accessors over a checkout or Worldtree view report that
+     * location even for clean paths read from Git. Not a license to read it.
+     */
+    virtual std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path)
+    {
+        return getPhysicalPath(path);
+    }
+
+    virtual std::optional<GitObjectSource> getGitObject(const CanonPath & path)
+    {
+        return std::nullopt;
     }
 
     /**

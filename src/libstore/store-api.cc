@@ -67,14 +67,16 @@ StoreConfig::StoreConfig(const Params & params)
 
 bool StoreDirConfig::isInStore(std::string_view path) const
 {
-    return isInDir(path, storeDir);
+    // Git source paths (`<gitSourceDir>/<oid>`) are store objects too.
+    return isInDir(path, storeDir) || isInDir(path, gitSourceDir());
 }
 
 std::pair<StorePath, CanonPath> StoreDirConfig::toStorePath(std::string_view path) const
 {
     if (!isInStore(path))
         throw Error("path '%1%' is not in the Nix store", path);
-    auto slash = path.find('/', storeDir.size() + 1);
+    auto dirSize = isInDir(path, storeDir) ? storeDir.size() : gitSourceDir().size();
+    auto slash = path.find('/', dirSize + 1);
     if (slash == std::string::npos)
         return {parseStorePath(path), CanonPath::root};
     else
@@ -152,6 +154,8 @@ StorePath Store::addToStore(
 
 void Store::addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
 {
+    for (const auto & [info, _] : pathsToCopy)
+        info.requireNarHash();
     std::atomic<size_t> nrDone{0};
     std::atomic<size_t> nrFailed{0};
     std::atomic<uint64_t> nrRunning{0};
@@ -318,6 +322,7 @@ ValidPathInfo Store::addToStoreSlow(
 
 void Store::narFromPath(const StorePath & path, Sink & sink)
 {
+    queryPathInfo(path)->requireNarHash();
     auto accessor = requireStoreObjectAccessor(path);
     SourcePath sourcePath{accessor};
     dumpPath(sourcePath, sink, FileSerialisationMethod::NixArchive);
@@ -428,14 +433,19 @@ StorePathSet Store::queryDerivationOutputs(const StorePath & path)
 
 StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
 {
-    if (!settings.getWorkerSettings().useSubstitutes)
-        return StorePathSet();
-
-    StorePathSet remaining;
+    // Git source paths have no `.narinfo` to ask for. A provider (Worldtree)
+    // supplies them independent of `substitute`; a store that fetches Git
+    // objects from binary caches (`git/<oid>.nar`) assumes they do, rather
+    // than probing each cache for each tree, and fails at fetch time if not.
+    StorePathSet res, remaining;
     for (auto & i : paths)
-        remaining.insert(i);
+        if (!i.isGit())
+            remaining.insert(i);
+        else if (hasGitSourceProvider() || (acceptsGitSourceNars() && settings.getWorkerSettings().useSubstitutes))
+            res.insert(i);
 
-    StorePathSet res;
+    if (remaining.empty() || !settings.getWorkerSettings().useSubstitutes)
+        return res;
 
     for (auto & sub : getDefaultSubstituters()) {
         if (remaining.empty())
@@ -786,7 +796,7 @@ std::string Store::makeValidityRegistration(const StorePathSet & paths, bool sho
         auto info = queryPathInfo(i);
 
         if (showHash) {
-            s += info->narHash.to_string(HashFormat::Base16, false) + "\n";
+            s += info->requireNarHash().to_string(HashFormat::Base16, false) + "\n";
             s += fmt("%1%\n", info->narSize);
         }
 
@@ -888,6 +898,36 @@ addCopiedProvenance(std::shared_ptr<const Provenance> provenance, Store & srcSto
     return std::make_shared<const CopiedProvenance>(srcStore.config.getReference().render(false), provenance);
 }
 
+void Store::addGitSourceCopy(const StorePath & path, const std::optional<GitSourceRecipe> & recipe, RepairFlag repair)
+{
+    assert(path.isGit());
+    auto hex = path.hashPart();
+    GitObjectSource source{
+        .oid = Hash::parseNonSRIUnprefixed(hex, hex.size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256)};
+    if (recipe && recipe->isSnapshot())
+        source.origin = GitObjectSource::Origin::Snapshot;
+    else if (recipe) {
+        source.origin = GitObjectSource::Origin::Filtered;
+        source.filterBase = recipe->base;
+        source.filterText = recipe->filter;
+    }
+    // The destination's provider must have (or reproduce) the object.
+    addGitSource(StorePath::gitName, source, repair);
+}
+
+/** Git source paths are never copied as NARs. */
+static void copyGitSource(Store & srcStore, Store & dstStore, const StorePath & path, RepairFlag repair)
+{
+    auto recipe = srcStore.queryGitSourceRecipe(path);
+    debug(
+        "copying Git source '%s' (%s)",
+        srcStore.printStorePath(path),
+        !recipe                ? "committed object"
+        : recipe->isSnapshot() ? "snapshot of uncommitted files"
+                               : "filtered tree");
+    dstStore.addGitSourceCopy(path, recipe, repair);
+}
+
 std::shared_ptr<const ValidPathInfo> copyStorePath(
     Store & srcStore, Store & dstStore, const StorePath & storePath, RepairFlag repair, CheckSigsFlag checkSigs)
 {
@@ -895,6 +935,11 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
        dstStore already has this path. */
     if (!repair && dstStore.isValidPath(storePath))
         return nullptr;
+
+    if (storePath.isGit()) {
+        copyGitSource(srcStore, dstStore, storePath, repair);
+        return srcStore.queryPathInfo(storePath).get_ptr();
+    }
 
     const auto & srcCfg = srcStore.config;
     const auto & dstCfg = dstStore.config;
@@ -908,6 +953,7 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
     PushActivity pact(act.id);
 
     auto srcInfo = srcStore.queryPathInfo(storePath);
+    srcInfo->requireNarHash(); // Git-only sources need descriptor transport, not a NAR copy.
     auto info = std::make_shared<ValidPathInfo>(*srcInfo);
 
     uint64_t total = 0;
@@ -946,6 +992,23 @@ std::shared_ptr<const ValidPathInfo> copyStorePath(
     dstStore.addToStore(*info, *source, repair, checkSigs);
 
     return info;
+}
+
+Hash Store::computeGitSourceHash(const StorePath & path)
+{
+    if (!path.isGit())
+        throw Error("'%s' is not a Git source path", printStorePath(path));
+    auto algo = path.hashPart().size() == 40 ? HashAlgorithm::SHA1 : HashAlgorithm::SHA256;
+    auto accessor = getGitSourceFSAccessor(false);
+    if (!accessor)
+        throw Unsupported("store '%s' cannot read Git source paths", config.getHumanReadableURI());
+    CanonPath root(path.to_string());
+    // A blob is a file and a tree a directory. Git hashes a symlink as the
+    // blob of its target, so the ID alone would not tell one from a blob.
+    if (auto st = accessor->maybeLstat(root);
+        st && st->type != SourceAccessor::tRegular && st->type != SourceAccessor::tDirectory)
+        throw Error("Git source path '%s' is not a regular file or directory", printStorePath(path));
+    return git::dumpHash(algo, SourcePath(ref(accessor), root)).hash;
 }
 
 std::map<StorePath, StorePath> copyPaths(
@@ -1037,8 +1100,15 @@ std::map<StorePath, StorePath> copyPaths(
         return storePathForDst;
     };
 
+    // References come first: recipes are published before any .narinfo
+    // that refers to their paths.
     for (auto & missingPath : sortedMissing) {
+        if (missingPath.isGit()) {
+            copyGitSource(srcStore, dstStore, missingPath, repair);
+            continue;
+        }
         auto info = srcStore.queryPathInfo(missingPath);
+        info->requireNarHash();
 
         auto storePathForDst = computeStorePathForDst(*info);
         pathsMap.insert_or_assign(missingPath, storePathForDst);

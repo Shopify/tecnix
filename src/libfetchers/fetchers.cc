@@ -209,7 +209,7 @@ std::tuple<StorePath, ref<SourceAccessor>, Input> Input::fetchToStore(const Sett
 
         auto storePath = nix::fetchToStore(settings, store, SourcePath(accessor), FetchMode::Copy, result.getName());
 
-        auto narHash = store.queryPathInfo(storePath)->narHash;
+        auto narHash = store.queryPathInfo(storePath)->requireNarHash();
         result.attrs.insert_or_assign("narHash", narHash.to_string(HashFormat::SRI, true));
 
         result.attrs.insert_or_assign("__final", Explicit<bool>(true));
@@ -324,7 +324,7 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
             settings.getCache()->upsert(
                 makeSourcePathToHashCacheKey(
                     *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
-                {{"hash", store.queryPathInfo(*storePath)->narHash.to_string(HashFormat::SRI, true)}});
+                {{"hash", store.queryPathInfo(*storePath)->requireNarHash().to_string(HashFormat::SRI, true)}});
         }
 
         accessor->provenance = std::make_shared<TreeProvenance>(*this);

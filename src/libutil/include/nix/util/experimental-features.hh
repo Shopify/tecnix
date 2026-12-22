@@ -42,6 +42,7 @@ enum struct ExperimentalFeature {
     WasmDerivations,
     Provenance,
     CNSA,
+    GitSourceImports,
 };
 
 extern std::set<std::string> stabilizedFeatures;

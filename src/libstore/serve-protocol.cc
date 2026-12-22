@@ -114,6 +114,7 @@ UnkeyedValidPathInfo ServeProto::Serialise<UnkeyedValidPathInfo>::read(const Sto
 void ServeProto::Serialise<UnkeyedValidPathInfo>::write(
     const StoreDirConfig & store, WriteConn conn, const UnkeyedValidPathInfo & info)
 {
+    info.requireNarHash(); // Even old versions omitting the hash cannot represent Git-only sources.
     conn.to << (info.deriver ? store.printStorePath(*info.deriver) : "");
 
     ServeProto::write(store, conn, info.references);
@@ -121,7 +122,7 @@ void ServeProto::Serialise<UnkeyedValidPathInfo>::write(
     conn.to << info.narSize // downloadSize, lie a little
             << info.narSize;
     if (conn.version >= ServeProto::Version{2, 4}) {
-        conn.to << info.narHash.to_string(HashFormat::Nix32, true) << renderContentAddress(info.ca);
+        conn.to << info.requireNarHash().to_string(HashFormat::Nix32, true) << renderContentAddress(info.ca);
         ServeProto::write(store, conn, info.sigs);
     }
 }

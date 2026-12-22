@@ -1,4 +1,6 @@
+#include "nix/util/forwarding-source-accessor.hh"
 #include "nix/expr/eval.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
 #include "tecnix/eval-data.hh"
 #include "nix/fetchers/fetch-to-store.hh"
@@ -9,6 +11,8 @@
 #include "nix/util/hash.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
+#include "nix/util/mounted-source-accessor.hh"
+#include "nix/util/users.hh"
 #include "nix/util/strings-inline.hh"
 #include "nix/util/util.hh"
 #include "nix/util/worldtree-client.hh"
@@ -322,6 +326,24 @@ static std::shared_ptr<WorldtreeConn> worldtreeControlConn(const EvalState & sta
     return accessorData(state)->worldtreeControlConn_;
 }
 
+std::function<Hash(bool isTree, std::string_view body)> getWorldtreeObjectWriter(const EvalState & state)
+{
+    if (state.settings.tectonixWorldtreeSocket.get().empty())
+        return {};
+    // Connect on the first upload only: evaluations that never write (e.g.
+    // historical --ref ones) must never touch the socket.
+    auto data = accessorData(state);
+    return [&state, data](bool isTree, std::string_view body) {
+        std::call_once(
+            data->worldtreeUploadConnFlag, [&state, data]() { data->worldtreeUploadConn_ = connectWorldtree(state); });
+        auto conn = data->worldtreeUploadConn_;
+        if (!conn)
+            throw Error("worldtree: no control connection for object uploads");
+        std::lock_guard<std::mutex> lock(conn->mutex);
+        return oidToHash(isTree ? conn->client.uploadTree(conn->ws, body) : conn->client.uploadBlob(conn->ws, body));
+    };
+}
+
 Hash getWorldTreeSha(const EvalState & state, std::string_view worldPath)
 {
     // The mutable root checkout needs its synthesized working-tree oid from the control
@@ -623,6 +645,13 @@ const std::string & getManifestContent(const EvalState & state)
     // immutable for this EvalState instance.
     std::call_once(accessorData(state)->tectonixManifestFlag, [&state]() {
         auto fullPath = CanonPath(TECTONIX_MANIFEST_PATH);
+        if (state.fetchSettings.gitSourceImports) {
+            // Unrecorded, as getTecnixManifestJson reads it: callers record the
+            // manifest entries they observe. No EvalState is const; this
+            // function keeps its const signature for its many callers.
+            accessorData(state)->tectonixManifestContent = readTecnixManifestUnrecorded(const_cast<EvalState &>(state));
+            return;
+        }
 
         // Mode A (`tec <cmd>`, materialized checkout): the working tree is the source of
         // truth and may carry uncommitted manifest edits (a zone added/removed in this
@@ -686,8 +715,99 @@ static StorePath worldtreeMountAccessor(
 static StorePath getLegacyTectonixZoneFromCheckout(
     EvalState & state, std::string_view zonePath, const boost::unordered_flat_set<std::string> * dirtyFiles = nullptr);
 
+namespace {
+
+/** `next` rooted at `prefix`: lets a zone be mounted without a Git object database. */
+struct TecnixSubtreeAccessor : ForwardingSourceAccessor
+{
+    CanonPath prefix;
+
+    TecnixSubtreeAccessor(ref<SourceAccessor> next, CanonPath prefix)
+        : ForwardingSourceAccessor(std::move(next))
+        , prefix(std::move(prefix))
+    {
+    }
+
+    CanonPath map(const CanonPath & path) const
+    {
+        return prefix / path;
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        next->readFile(map(path), sink, sizeCallback);
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        return next->maybeLstat(map(path));
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        return next->readDirectory(map(path));
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        return next->readLink(map(path));
+    }
+
+    std::string showPath(const CanonPath & path) override
+    {
+        return next->showPath(map(path));
+    }
+
+    bool tracksEvalAccesses(const CanonPath & path) override
+    {
+        return next->tracksEvalAccesses(map(path));
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
+    {
+        auto [fingerprintPath, fingerprint] = next->getFingerprint(map(path));
+        if (!fingerprintPath.isWithin(prefix))
+            return {path, std::nullopt};
+        return {fingerprintPath.removePrefix(prefix), std::move(fingerprint)};
+    }
+
+    std::optional<GitObjectSource> getGitObject(const CanonPath & path) override
+    {
+        return next->getGitObject(map(path));
+    }
+
+    std::optional<std::filesystem::path> getSourceLocation(const CanonPath & path) override
+    {
+        return next->getSourceLocation(map(path));
+    }
+
+    void recordEvalAccess(const CanonPath & path) override
+    {
+        next->recordEvalAccess(map(path));
+    }
+
+    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
+    {
+        return next->getPhysicalPath(map(path));
+    }
+};
+
+} // namespace
+
 StorePath getLegacyTectonixZoneStorePath(EvalState & state, std::string_view zonePath)
 {
+    if (state.fetchSettings.gitSourceImports) {
+        // Certify the full zone before mounting a raw accessor. The legacy
+        // overlay/export-ignore/LFS paths below cannot supply raw identity.
+        auto source = getTecnixRepoAccessor(state)->getGitObject(CanonPath(normalizeZonePath(zonePath)));
+        if (!source)
+            throw Error("zone '%s' has no raw Git object identity", zonePath);
+        // Read through the Tecnix accessor rather than a local object database,
+        // keeping its dirty guards and access recording for every zone read.
+        auto accessor =
+            make_ref<TecnixSubtreeAccessor>(getTecnixRepoAccessor(state), CanonPath(normalizeZonePath(zonePath)));
+        return worldtreeMountAccessor(state, source->oid, zonePath, accessor);
+    }
     // A worldtree sandbox has two source regimes but only one filesystem accessor:
     // the mutable root checkout path for ordinary evaluation, or the immutable
     // commit/zone path for --ref. Only the former needs control RPCs for its dirty
@@ -763,10 +883,15 @@ worldtreeMountAccessor(EvalState & state, const Hash & treeSha, std::string_view
     std::string name = "zone-" + sanitizeZoneNameForStore(zonePath);
 
     if (!state.settings.lazyTrees) {
-        // Eager: copy the zone content into the store now (content-addressed by content).
+        // Eager: import the zone now, or only calculate its path for a
+        // read-only Git-source evaluation.
         FetchToStoreCallerScope callerScope(FetchToStoreCaller::TectonixZone);
         auto storePath = fetchToStore(
-            state.fetchSettings, *state.store, SourcePath(accessor, CanonPath::root), FetchMode::Copy, name);
+            state.fetchSettings,
+            *state.store,
+            SourcePath(accessor, CanonPath::root),
+            state.fetchSettings.gitSourceImports && state.settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
+            name);
         state.allowPath(storePath);
         return storePath;
     }

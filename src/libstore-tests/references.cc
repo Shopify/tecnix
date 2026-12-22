@@ -43,6 +43,55 @@ INSTANTIATE_TEST_CASE_P(
         RewriteParams{"foooo", "bazoo", {{"fou", "bar"}, {"foo", "baz"}}},
         RewriteParams{"foooo", "foooo", {}}));
 
+TEST(references, scanGitObjectIds)
+{
+    // Hex Git object IDs, the hash parts of /nix/git/<oid>; both contain 'e',
+    // which Nix base-32 lacks.
+    std::string sha1 = "37b35b2e0c88cbcfaf9ed14051ee380d55f06184";
+    std::string sha256 = "4cebec2e9f392ecc6430be8db87e8dd2eeeed6c64cebec2e9f392ecc6430be8d";
+    std::string storeHash = "dc04vv14dak1c1r48qa0m23vr9jy8sm0";
+    auto s = "src=/nix/git/" + sha1 + "\n" + "/nix/store/" + storeHash + "-x " + "/nix/git/" + sha256 + "!";
+
+    {
+        RefScanSink scanner(StringSet{sha1, sha256, storeHash});
+        scanner(s);
+        ASSERT_EQ(scanner.getResult(), StringSet({sha1, sha256, storeHash}));
+    }
+
+    {
+        // References spanning fragment boundaries, down to single bytes.
+        RefScanSink scanner(StringSet{sha1, sha256, storeHash});
+        for (auto & c : s)
+            scanner(std::string(1, c));
+        ASSERT_EQ(scanner.getResult(), StringSet({sha1, sha256, storeHash}));
+    }
+
+    {
+        RefScanSink scanner(StringSet{sha1});
+        scanner("nothing here " + sha1.substr(0, 39) + "x");
+        ASSERT_EQ(scanner.getResult(), StringSet{});
+    }
+
+    {
+        // Uppercase hex is not a Git source path's spelling.
+        std::string upper = sha1;
+        for (auto & c : upper)
+            c = std::toupper(c);
+        RefScanSink scanner(StringSet{sha1});
+        scanner(upper);
+        ASSERT_EQ(scanner.getResult(), StringSet{});
+    }
+}
+
+TEST(references, pathScanFindsGitSourcePaths)
+{
+    auto git = StorePath::parseGitBaseName("37b35b2e0c88cbcfaf9ed14051ee380d55f06184");
+    StorePath store{"dc04vv14dak1c1r48qa0m23vr9jy8sm0-foo"};
+    auto sink = PathRefScanSink::fromPaths({git, store});
+    sink("#!/bin/sh\nexec cat /nix/git/37b35b2e0c88cbcfaf9ed14051ee380d55f06184/graft.toml\n");
+    ASSERT_EQ(sink.getResultPaths(), StorePathSet{git});
+}
+
 TEST(references, scan)
 {
     std::string hash1 = "dc04vv14dak1c1r48qa0m23vr9jy8sm0";

@@ -1,4 +1,5 @@
 #include "nix/store/nar-info-disk-cache.hh"
+#include "nix/store/nar-info.hh"
 
 #include <gtest/gtest.h>
 #include <rapidcheck/gtest.h>
@@ -124,6 +125,41 @@ TEST(NarInfoDiskCacheImpl, create_and_read)
         //     ASSERT_EQ(r->wantMassQuery, wantMassQuery);
         //     ASSERT_EQ(r->priority, prio + 20);
         // }
+    }
+}
+
+TEST(NarInfoDiskCacheImpl, git_source_references_round_trip)
+{
+    // A store path may reference a Git source path (`/nix/git/<oid>`), whose
+    // base name is the bare object ID; a cached narinfo must read back with it.
+    auto tmpDir = createTempDir();
+    AutoDelete delTmpDir(tmpDir);
+    auto dbPath(tmpDir / "test-narinfo-disk-cache.sqlite");
+
+    auto gitRef = StorePath::fromGitObject(
+        Hash::parseNonSRIUnprefixed("93d0169805646f320269a63acc73f9383e63360a", HashAlgorithm::SHA1));
+    StorePath path{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-uses-git-source"};
+    StorePath ordinaryRef{"n5wkd9frr45pa74if5gpz9j7mifg27fh-dep"};
+
+    {
+        auto cache = NarInfoDiskCache::getTest(
+            settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL}, dbPath);
+        cache->createCache("http://foo", "/nix/store", {});
+        auto info = std::make_shared<NarInfo>(std::string("/nix/store"), path, Hash::dummy);
+        info->narSize = 123;
+        info->references = {gitRef, ordinaryRef};
+        cache->upsertNarInfo("http://foo", std::string(path.hashPart()), info);
+    }
+
+    {
+        // A new cache object reads the row from the database, not from memory.
+        auto cache = NarInfoDiskCache::getTest(
+            settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL}, dbPath);
+        cache->createCache("http://foo", "/nix/store", {});
+        auto [outcome, narInfo] = cache->lookupNarInfo("http://foo", std::string(path.hashPart()));
+        ASSERT_EQ(outcome, NarInfoDiskCache::oValid);
+        ASSERT_TRUE(narInfo);
+        EXPECT_EQ(narInfo->references, (StorePathSet{gitRef, ordinaryRef}));
     }
 }
 

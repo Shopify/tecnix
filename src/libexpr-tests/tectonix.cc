@@ -2,12 +2,17 @@
 #include <gmock/gmock.h>
 
 #include "nix/expr/tests/libexpr.hh"
+#include "nix/fetchers/fetch-settings.hh"
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-settings.hh"
+#include "nix/expr/eval-cache.hh"
 #include "nix/expr/tecnix/source-accessors.hh"
+#include "nix/expr/tecnix/source-filter.hh"
 #include "nix/fetchers/git-utils.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
+#include "nix/util/environment-variables.hh"
 
 #include <git2/global.h>
 #include <git2/repository.h>
@@ -18,6 +23,7 @@
 #include <git2/index.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
+#include <sys/xattr.h>
 #include <thread>
 #include <mutex>
 #include <map>
@@ -55,6 +61,11 @@ public:
         repoPath = createTempDir();
         delTmpDir = std::make_unique<AutoDelete>(repoPath, true);
 
+        // The fetcher cache must be writable and must not dirty the repository.
+        cacheDir = createTempDir();
+        delCacheDir = std::make_unique<AutoDelete>(cacheDir, true);
+        setEnv("XDG_CACHE_HOME", cacheDir.string().c_str());
+
         // Initialize git repo and create test structure
         git_libgit2_init();
         createTestRepository();
@@ -63,7 +74,11 @@ public:
     void TearDown() override
     {
         delTmpDir.reset();
+        delCacheDir.reset();
     }
+
+    std::filesystem::path cacheDir;
+    std::unique_ptr<AutoDelete> delCacheDir;
 
     void createTestRepository()
     {
@@ -149,9 +164,20 @@ public:
             const std::filesystem::path & repoPath,
             const std::string & commitSha,
             bool withCheckout = false,
-            const std::filesystem::path & worldtreeMount = {})
+            const std::filesystem::path & worldtreeMount = {},
+            bool gitSources = false)
             : store(openStore("dummy://"))
         {
+            fetchSettings.gitSourceImports = gitSources;
+            if (gitSources) {
+                // The resolver contract's reference implementation: plain Git.
+                auto resolver = repoPath / ".git" / "tecnix-test-resolver";
+                std::ofstream(resolver) << "#!/bin/sh\nexec git -C '" << repoPath.string()
+                                        << "' rev-parse --verify --quiet \"$1:$2\"\n";
+                std::filesystem::permissions(resolver, std::filesystem::perms::owner_all);
+                fetchSettings.gitSourceObjectResolver = resolver.string();
+                fetchSettings.gitSourceRoots = Strings{repoPath.string()};
+            }
             evalSettings.nixPath = {};
             evalSettings.tectonixGitDir = (repoPath / ".git").string();
             evalSettings.tectonixGitSha = commitSha;
@@ -167,10 +193,10 @@ public:
             state = std::make_unique<EvalState>(LookupPath{}, store, fetchSettings, evalSettings, nullptr);
         }
 
-        Value eval(const std::string & input)
+        Value eval(const std::string & input, std::optional<SourcePath> base = std::nullopt)
         {
             Value v;
-            Expr * e = state->parseExprFromString(input, state->rootPath(CanonPath::root));
+            Expr * e = state->parseExprFromString(input, base.value_or(state->rootPath(CanonPath::root)));
             state->eval(e, v);
             state->forceValue(v, noPos);
             return v;
@@ -195,6 +221,590 @@ public:
 // ============================================================================
 // Phase 4: Builtin Tests - __unsafeTectonixInternalManifest
 // ============================================================================
+
+TEST_F(TectonixTest, gitObjectSource_matches_the_pinned_tree)
+{
+    auto ctx = createTectonixContext();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto repo = getWorldRepo(*ctx->state);
+    auto tree = repo->getCommitTree(Hash::parseNonSRIUnprefixed(commitSha, HashAlgorithm::SHA1));
+    for (auto path : {CanonPath::root, CanonPath("areas/tools/dev"), CanonPath("areas/tools/dev/zone.nix")}) {
+        auto source = accessor->getGitObject(path);
+        ASSERT_TRUE(source);
+        auto expected = repo->getPathInfo(tree, std::string(path.rel()));
+        ASSERT_TRUE(expected);
+        EXPECT_EQ(source->oid, expected->oid);
+    }
+}
+
+TEST_F(TectonixTest, gitObjectSource_is_absent_for_dirty_paths_without_a_snapshot_writer)
+{
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    writeFile("areas/tools/dev/new.txt", "untracked");
+    std::filesystem::remove(repoPath / "areas/tools/dev/README.md");
+    auto ctx = createTectonixContext(true); // Not Git-source mode: no snapshot writer.
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+
+    // Dirty bytes have no Git identity here; callers import them ordinarily.
+    for (auto path : {
+             CanonPath("areas/tools/dev/zone.nix"),
+             CanonPath("areas/tools/dev/new.txt"),
+             CanonPath("areas/tools/dev/README.md"),
+             CanonPath("areas/tools/dev"),
+             CanonPath("areas/tools"),
+             CanonPath::root,
+             CanonPath("areas/tools/dev/zone.nix/child"),
+         })
+        EXPECT_FALSE(accessor->getGitObject(path)) << path;
+    EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec/zone.nix")));
+    EXPECT_TRUE(accessor->getGitObject(CanonPath("areas/tools/tec")));
+    EXPECT_EQ(accessor->readFile(CanonPath("areas/tools/dev/zone.nix")), "{ changed = true; }");
+}
+
+class TectonixGitSourceTest : public TectonixTest
+{
+    std::set<ExperimentalFeature> previousFeatures;
+
+public:
+    void SetUp() override
+    {
+        TectonixTest::SetUp();
+        previousFeatures = experimentalFeatureSettings.experimentalFeatures.get();
+        auto enabled = previousFeatures;
+        enabled.insert(Xp::GitSourceImports); // Implies git-hashing.
+        experimentalFeatureSettings.experimentalFeatures = enabled;
+    }
+
+    void TearDown() override
+    {
+        experimentalFeatureSettings.experimentalFeatures = previousFeatures;
+        TectonixTest::TearDown();
+    }
+
+    std::unique_ptr<TectonixEvalContext> gitContext()
+    {
+        return std::make_unique<TectonixEvalContext>(repoPath, commitSha, true, std::filesystem::path{}, true);
+    }
+
+    std::filesystem::path fakeResolver(const std::string & body)
+    {
+        auto path = repoPath / ".git" / "fake-resolver";
+        std::ofstream(path) << "#!/bin/sh\n" << body << "\n";
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+        return path;
+    }
+};
+
+TEST_F(TectonixGitSourceTest, resolver_is_required_and_matches_the_pinned_tree)
+{
+    {
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = "";
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state), Error);
+    }
+    {
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = "relative-resolver";
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state), Error);
+    }
+    auto ctx = gitContext();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto repo = getWorldRepo(*ctx->state);
+    auto tree = repo->getCommitTree(Hash::parseNonSRIUnprefixed(commitSha, HashAlgorithm::SHA1));
+    for (auto path : {CanonPath::root, CanonPath("areas/tools/dev"), CanonPath("areas/tools/dev/zone.nix")}) {
+        auto source = accessor->getGitObject(path);
+        ASSERT_TRUE(source);
+        EXPECT_TRUE(source->gitDir.empty());
+        EXPECT_EQ(source->oid, repo->getPathInfo(tree, std::string(path.rel()))->oid);
+    }
+    EXPECT_THROW(accessor->getGitObject(CanonPath("areas/tools/missing")), Error);
+}
+
+TEST_F(TectonixGitSourceTest, worldtree_projection_uses_the_resolver_without_a_git_dir)
+{
+    auto mount = repoPath / "worldtree";
+    auto manifestDir = mount / "tecnix" / commitSha / "W-000000";
+    std::filesystem::create_directories(manifestDir);
+    std::ofstream(manifestDir / "manifest.json") << TEST_MANIFEST;
+    auto log = repoPath / ".git" / "resolver.log";
+    auto oid = std::string(40, 'a');
+    auto resolver = fakeResolver("printf '%s:%s\\n' \"$1\" \"$2\" >> '" + log.string() + "'\necho " + oid);
+    auto ctx = std::make_unique<TectonixEvalContext>(repoPath, commitSha, false, mount, true);
+    ctx->evalSettings.tectonixGitDir = (repoPath / "no-such-git-dir").string();
+    ctx->fetchSettings.gitSourceObjectResolver = resolver.string();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto expected = Hash::parseNonSRIUnprefixed(oid, HashAlgorithm::SHA1);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, expected);
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, expected); // Cached per path.
+    EXPECT_EQ(accessor->getGitObject(CanonPath::root)->oid, expected);
+    EXPECT_EQ(readFile(log), commitSha + ":areas/tools/dev\n" + commitSha + ":\n");
+    EXPECT_FALSE(std::filesystem::exists(repoPath / "no-such-git-dir"));
+}
+
+TEST_F(TectonixGitSourceTest, worldtree_view_xattrs_supply_identities_without_the_resolver)
+{
+    auto mount = repoPath / "worldtree";
+    auto revision = mount / "tecnix" / commitSha;
+    std::filesystem::create_directories(revision / "W-000000");
+    std::ofstream(revision / "W-000000" / "manifest.json") << TEST_MANIFEST;
+    auto zone = revision / "W-000001"; // //areas/tools/dev
+    std::filesystem::create_directories(zone / "sub");
+    std::ofstream(zone / "zone.nix") << "{ }";
+    std::filesystem::create_symlink("zone.nix", zone / "link");
+    auto treeOid = std::string(40, 'b'), subOid = std::string(40, 'c'), blobOid = std::string(40, 'd');
+    auto set = [](const std::filesystem::path & p, const char * name, const std::string & value) {
+#ifdef __APPLE__
+        return ::setxattr(p.c_str(), name, value.data(), value.size(), 0, 0) == 0;
+#else
+        return ::setxattr(p.c_str(), name, value.data(), value.size(), 0) == 0;
+#endif
+    };
+    if (!set(zone, "user.worldtree.tree-oid", treeOid))
+        GTEST_SKIP() << "file system does not support user xattrs";
+    ASSERT_TRUE(set(zone / "sub", "user.worldtree.tree-oid", subOid));
+    ASSERT_TRUE(set(zone / "zone.nix", "user.worldtree.blob-oid", blobOid));
+
+    auto log = repoPath / ".git" / "resolver.log";
+    auto resolved = std::string(40, 'a');
+    auto resolver = fakeResolver("printf '%s\\n' \"$2\" >> '" + log.string() + "'\necho " + resolved);
+    auto ctx = std::make_unique<TectonixEvalContext>(repoPath, commitSha, false, mount, true);
+    ctx->evalSettings.tectonixGitDir = (repoPath / "no-such-git-dir").string();
+    ctx->fetchSettings.gitSourceObjectResolver = resolver.string();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    auto sha1 = [](const std::string & s) { return Hash::parseNonSRIUnprefixed(s, HashAlgorithm::SHA1); };
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev"))->oid, sha1(treeOid));
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/sub"))->oid, sha1(subOid));
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/zone.nix"))->oid, sha1(blobOid));
+    EXPECT_FALSE(std::filesystem::exists(log)); // No process for any of them.
+    // Where the view has no xattr, the resolver still answers.
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools/dev/link"))->oid, sha1(resolved)); // Symlink.
+    EXPECT_EQ(accessor->getGitObject(CanonPath("areas/tools"))->oid, sha1(resolved));          // Synthesized.
+    EXPECT_EQ(readFile(log), "areas/tools/dev/link\nareas/tools\n");
+}
+
+TEST_F(TectonixGitSourceTest, invalid_or_failed_resolver_output_is_rejected)
+{
+    for (auto body : {
+             std::string("echo not-an-object-id"),
+             "echo " + std::string(40, 'A'),
+             "echo " + std::string(39, 'a'),
+             "printf '%s\\n%s\\n' " + std::string(40, 'a') + " " + std::string(40, 'b'),
+             std::string("exit 3"),
+         }) {
+        SCOPED_TRACE(body);
+        auto ctx = gitContext();
+        ctx->fetchSettings.gitSourceObjectResolver = fakeResolver(body).string();
+        EXPECT_THROW(getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev")), Error);
+    }
+}
+
+TEST_F(TectonixGitSourceTest, literals_and_builtins_path_use_git_addresses)
+{
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev/zone.nix"));
+    ASSERT_TRUE(source);
+    auto expected = ctx->store->printStorePath(StorePath::fromGitObject(source->oid));
+    EXPECT_EQ(ctx->eval("\"${./zone.nix}\"", base).string_view(), expected);
+    EXPECT_EQ(ctx->eval("builtins.path { path = ./zone.nix; }", base).string_view(), expected);
+    EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ }");
+    auto dirSource = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
+    ASSERT_TRUE(dirSource);
+    auto dirExpected = ctx->store->printStorePath(StorePath::fromGitObject(dirSource->oid));
+    EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), dirExpected);
+}
+
+/* libgit2 helpers for the expected IDs of snapshot objects. */
+static Hash toNixHash(const git_oid & oid)
+{
+    char hex[41];
+    git_oid_tostr(hex, sizeof(hex), &oid);
+    return Hash::parseNonSRIUnprefixed(hex, HashAlgorithm::SHA1);
+}
+
+/* Git's blob framing: SHA-1 of "blob <size>\0<bytes>". */
+static git_oid blobOid(std::string_view bytes)
+{
+    auto object = fmt("blob %d", bytes.size()) + std::string(1, '\0') + std::string(bytes);
+    auto hex = hashString(HashAlgorithm::SHA1, object).gitRev();
+    git_oid oid;
+    EXPECT_EQ(git_oid_fromstr(&oid, hex.c_str()), 0);
+    return oid;
+}
+
+/* `tree` at `rel` (a directory of the committed tree) with entries replaced or added. */
+static git_oid treeWith(
+    git_repository * repo,
+    const std::string & commitSha,
+    const std::string & rel,
+    const std::vector<std::tuple<std::string, git_oid, git_filemode_t>> & entries)
+{
+    // Entries may name objects not (yet) in the repository.
+    git_libgit2_opts(GIT_OPT_ENABLE_STRICT_OBJECT_CREATION, 0);
+    git_oid commitOid;
+    EXPECT_EQ(git_oid_fromstr(&commitOid, commitSha.c_str()), 0);
+    git_commit * commit = nullptr;
+    EXPECT_EQ(git_commit_lookup(&commit, repo, &commitOid), 0);
+    git_tree * root = nullptr;
+    EXPECT_EQ(git_commit_tree(&root, commit), 0);
+    git_tree_entry * entry = nullptr;
+    EXPECT_EQ(git_tree_entry_bypath(&entry, root, rel.c_str()), 0);
+    git_tree * tree = nullptr;
+    EXPECT_EQ(git_tree_lookup(&tree, repo, git_tree_entry_id(entry)), 0);
+    git_treebuilder * builder = nullptr;
+    EXPECT_EQ(git_treebuilder_new(&builder, repo, tree), 0);
+    for (auto & [name, oid, mode] : entries)
+        EXPECT_EQ(git_treebuilder_insert(nullptr, builder, name.c_str(), &oid, mode), 0);
+    git_oid out;
+    EXPECT_EQ(git_treebuilder_write(&out, builder), 0);
+    git_treebuilder_free(builder);
+    git_tree_free(tree);
+    git_tree_entry_free(entry);
+    git_tree_free(root);
+    git_commit_free(commit);
+    return out;
+}
+
+TEST_F(TectonixGitSourceTest, dirty_paths_are_snapshotted_into_git_objects)
+{
+    auto dev = [&](TectonixEvalContext & ctx) { return ctx.state->rootPath((repoPath / "areas/tools/dev").string()); };
+    auto oidOf = [](std::string_view gitPath) {
+        return Hash::parseNonSRIUnprefixed(gitPath.substr(gitPath.rfind('/') + 1), HashAlgorithm::SHA1);
+    };
+    std::string committedDev, cleanFiltered;
+    {
+        auto ctx = gitContext();
+        committedDev = std::string(ctx->eval("\"${./.}\"", dev(*ctx)).string_view());
+        cleanFiltered = std::string(
+            ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", dev(*ctx)).string_view());
+    }
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    {
+        auto ctx = gitContext();
+        auto base = dev(*ctx);
+        // Reads see the dirty bytes.
+        EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ changed = true; }");
+        EXPECT_TRUE(ctx->eval("builtins.pathExists ./zone.nix", base).boolean());
+        auto file = std::string(ctx->eval("\"${./zone.nix}\"", base).string_view());
+        auto dir = std::string(ctx->eval("\"${./.}\"", base).string_view());
+        // Tecnix wrote them into the repository (like `git add`) for the materializer.
+        EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(oidOf(file)));
+        EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(oidOf(dir)));
+        // They are the Git objects of what the accessor shows.
+        git_repository * repo = nullptr;
+        ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+        auto blob = blobOid("{ changed = true; }");
+        auto tree = treeWith(repo, commitSha, "areas/tools/dev", {{"zone.nix", blob, GIT_FILEMODE_BLOB}});
+        git_repository_free(repo);
+        EXPECT_EQ(file, ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(blob))));
+        EXPECT_EQ(dir, ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(tree))));
+        EXPECT_NE(dir, committedDev);
+        EXPECT_NO_THROW(getTecnixRepoAccessor(*ctx->state)->getFingerprint(CanonPath("areas/tools/dev")));
+        EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
+    }
+    // A filter that excludes the only edited file gives the clean filtered tree.
+    writeFile("areas/tools/dev/zone.nix", "{ }");
+    writeFile("areas/tools/dev/README.md", "edited");
+    {
+        auto ctx = gitContext();
+        EXPECT_EQ(
+            ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", dev(*ctx)).string_view(),
+            cleanFiltered);
+    }
+    // Reverting the edits gives the committed identity again.
+    writeFile("areas/tools/dev/README.md", "Dev zone");
+    auto ctx = gitContext();
+    EXPECT_EQ(ctx->eval("\"${./.}\"", dev(*ctx)).string_view(), committedDev);
+}
+
+TEST_F(TectonixGitSourceTest, canonical_checkout_alias_sees_dirty_bytes)
+{
+    auto aliasDir = createTempDir();
+    AutoDelete deleteAlias(aliasDir, true);
+    auto alias = aliasDir / "checkout";
+    std::filesystem::create_directory_symlink(repoPath, alias);
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    auto ctx = std::make_unique<TectonixEvalContext>(alias, commitSha, true, std::filesystem::path{}, true);
+    auto physical = std::filesystem::canonical(repoPath) / "areas/tools/dev";
+    auto base = ctx->state->rootPath(physical.string());
+    // The canonical spelling maps to the same dirty-aware accessor: never the committed bytes.
+    EXPECT_EQ(ctx->eval("builtins.readFile ./zone.nix", base).string_view(), "{ changed = true; }");
+    EXPECT_EQ(
+        ctx->eval("\"${./zone.nix}\"", base).string_view(),
+        ctx->store->printStorePath(StorePath::fromGitObject(toNixHash(blobOid("{ changed = true; }")))));
+    EXPECT_EQ(ctx->eval("builtins.readFile ../tec/zone.nix", base).string_view(), "{ }");
+}
+
+TEST_F(TectonixGitSourceTest, newly_added_directories_are_part_of_the_snapshot)
+{
+    createDir("areas/tools/dev/new");
+    writeFile("areas/tools/dev/new/file", "untracked");
+    auto ctx = gitContext();
+    auto accessor = getTecnixRepoAccessor(*ctx->state);
+    EXPECT_EQ(accessor->maybeLstat(CanonPath("areas/tools/dev/new"))->type, SourceAccessor::tDirectory);
+    auto newDirOid = accessor->getGitObject(CanonPath("areas/tools/dev/new"))->oid;
+    auto devOid = accessor->getGitObject(CanonPath("areas/tools/dev"))->oid;
+    EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(newDirOid));
+    EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(devOid));
+
+    git_libgit2_opts(GIT_OPT_ENABLE_STRICT_OBJECT_CREATION, 0);
+    git_repository * repo = nullptr;
+    ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+    git_treebuilder * builder = nullptr;
+    ASSERT_EQ(git_treebuilder_new(&builder, repo, nullptr), 0);
+    auto file = blobOid("untracked");
+    ASSERT_EQ(git_treebuilder_insert(nullptr, builder, "file", &file, GIT_FILEMODE_BLOB), 0);
+    git_oid newDir;
+    ASSERT_EQ(git_treebuilder_write(&newDir, builder), 0);
+    git_treebuilder_free(builder);
+    auto dev = treeWith(repo, commitSha, "areas/tools/dev", {{"new", newDir, GIT_FILEMODE_TREE}});
+    git_repository_free(repo);
+    EXPECT_EQ(newDirOid, toNixHash(newDir));
+    EXPECT_EQ(devOid, toNixHash(dev));
+}
+
+TEST_F(TectonixGitSourceTest, filters_hashes_and_flat_imports_are_ordinary_store_paths)
+{
+    // builtins.path's ordinary branch follows the global read-only flag: only
+    // compute store paths, the dummy store cannot hold any.
+    auto oldReadOnly = settings.readOnlyMode;
+    settings.readOnlyMode = true;
+    Finally restoreReadOnly([&]() { settings.readOnlyMode = oldReadOnly; });
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto plain = std::string(ctx->eval("\"${./.}\"", base).string_view());
+    EXPECT_TRUE(plain.starts_with(ctx->store->printStorePath(
+        StorePath::fromGitObject(
+            getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"))->oid))));
+    // A filter, an expected hash or flat ingestion asks for Nix semantics:
+    // ordinary store paths, inside `git-source-roots` too. Nothing breaks.
+    for (auto expr : {
+             "builtins.filterSource (p: t: true) ./.",
+             "builtins.path { path = ./.; filter = p: t: baseNameOf p != \"zone.nix\"; }",
+             "builtins.path { path = ./zone.nix; recursive = false; }",
+         }) {
+        auto result = std::string(ctx->eval(expr, base).string_view());
+        EXPECT_TRUE(result.starts_with(ctx->store->storeDir + "/")) << expr << " gave " << result;
+    }
+    // The filter runs and changes the result.
+    EXPECT_NE(
+        ctx->eval("builtins.path { path = ./.; name = \"s\"; filter = p: t: true; }", base).string_view(),
+        ctx->eval("builtins.path { path = ./.; name = \"s\"; filter = p: t: false; }", base).string_view());
+    // sha256 is checked as for any ordinary import.
+    EXPECT_THROW(
+        ctx->eval(
+            "builtins.path { path = ./.; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }", base),
+        Error);
+    EXPECT_EQ(ctx->eval("\"${./.}\"", base).string_view(), plain); // Plain imports stay Git objects.
+}
+
+/* The expected filtered tree, built independently with libgit2's tree builder:
+   kept entries copied from the base tree, excluded directories not entered,
+   directories left empty dropped. */
+static git_oid libgit2FilteredTree(
+    git_repository * repo,
+    const git_oid & treeOid,
+    const std::string & prefix,
+    const tecnix::GitIgnore & ignore,
+    bool & empty)
+{
+    git_tree * tree = nullptr;
+    EXPECT_EQ(git_tree_lookup(&tree, repo, &treeOid), 0);
+    git_treebuilder * builder = nullptr;
+    EXPECT_EQ(git_treebuilder_new(&builder, repo, nullptr), 0);
+    for (size_t i = 0; i < git_tree_entrycount(tree); ++i) {
+        auto entry = git_tree_entry_byindex(tree, i);
+        std::string name = git_tree_entry_name(entry);
+        auto rel = prefix.empty() ? name : prefix + "/" + name;
+        bool isDir = git_tree_entry_type(entry) == GIT_OBJECT_TREE;
+        if (ignore.isIgnored(rel, isDir))
+            continue;
+        git_oid oid = *git_tree_entry_id(entry);
+        if (isDir) {
+            bool subEmpty = false;
+            oid = libgit2FilteredTree(repo, oid, rel, ignore, subEmpty);
+            if (subEmpty)
+                continue;
+        }
+        EXPECT_EQ(git_treebuilder_insert(nullptr, builder, name.c_str(), &oid, git_tree_entry_filemode(entry)), 0);
+    }
+    empty = git_treebuilder_entrycount(builder) == 0;
+    git_oid out;
+    EXPECT_EQ(git_treebuilder_write(&out, builder), 0);
+    git_treebuilder_free(builder);
+    git_tree_free(tree);
+    return out;
+}
+
+TEST_F(TectonixGitSourceTest, tecnixSource_filters_into_a_git_tree)
+{
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath((repoPath / "areas").string());
+    auto plain = std::string(ctx->eval("\"${./.}\"", base).string_view());
+    // Without patterns, or when nothing is excluded, it is the plain path.
+    EXPECT_EQ(ctx->eval("builtins.tecnixSource { path = ./.; }", base).string_view(), plain);
+    EXPECT_EQ(
+        ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"no-such-file\" ]; }", base).string_view(), plain);
+
+    git_repository * repo = nullptr;
+    ASSERT_EQ(git_repository_open(&repo, repoPath.string().c_str()), 0);
+    git_oid commitOid;
+    ASSERT_EQ(git_oid_fromstr(&commitOid, commitSha.c_str()), 0);
+    git_commit * commit = nullptr;
+    ASSERT_EQ(git_commit_lookup(&commit, repo, &commitOid), 0);
+    git_tree * root = nullptr;
+    ASSERT_EQ(git_commit_tree(&root, commit), 0);
+    git_oid areas = *git_tree_entry_id(git_tree_entry_byname(root, "areas"));
+
+    for (auto lines : std::vector<std::vector<std::string>>{
+             {"README.md"},                    // A file at one depth: only its ancestors are rewritten.
+             {"/platform/"},                   // A whole directory.
+             {"*.nix", "!tools/tec/zone.nix"}, // Negation; platform/core and platform become empty.
+         }) {
+        tecnix::GitIgnore ignore(lines);
+        std::string list;
+        for (auto & l : lines)
+            list += " \"" + l + "\"";
+        auto result = std::string(
+            ctx->eval("builtins.tecnixSource { path = ./.; ignore = [" + list + " ]; }", base).string_view());
+        bool empty = false;
+        auto expected = libgit2FilteredTree(repo, areas, "", ignore, empty);
+        char hex[41];
+        git_oid_tostr(hex, sizeof(hex), &expected);
+        auto expectedHash = Hash::parseNonSRIUnprefixed(hex, HashAlgorithm::SHA1);
+        EXPECT_EQ(result, ctx->store->printStorePath(StorePath::fromGitObject(expectedHash))) << list;
+        EXPECT_NE(result, plain) << list;
+        // Written into the repository (like `git add`) for the materializer.
+        EXPECT_TRUE(getWorldRepo(*ctx->state)->hasObject(expectedHash)) << list;
+    }
+    git_tree_free(root);
+    git_commit_free(commit);
+    git_repository_free(repo);
+
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = /no-such-world-path; }", base), Error);
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"a\\nb\" ]; }", base), Error);
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = ./.; bogus = 1; }", base), Error);
+}
+
+TEST_F(TectonixTest, tecnixSource_without_git_sources_is_an_ordinary_filtered_import)
+{
+    // builtins.path's ordinary branch follows the global read-only flag: only
+    // compute store paths, the dummy store cannot hold any.
+    auto oldReadOnly = settings.readOnlyMode;
+    settings.readOnlyMode = true;
+    Finally restoreReadOnly([&]() { settings.readOnlyMode = oldReadOnly; });
+    auto ctx = createTectonixContext(true);
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    auto filtered =
+        std::string(ctx->eval("builtins.tecnixSource { path = ./.; ignore = [ \"README.md\" ]; }", base).string_view());
+    // Same content and name as the equivalent filter function: an ordinary store path.
+    EXPECT_EQ(
+        filtered,
+        ctx->eval("builtins.path { path = ./.; name = \"dev\"; filter = p: t: baseNameOf p != \"README.md\"; }", base)
+            .string_view());
+    EXPECT_TRUE(filtered.starts_with(ctx->store->storeDir + "/"));
+    EXPECT_NE(filtered, ctx->eval("builtins.path { path = ./.; name = \"dev\"; }", base).string_view());
+    EXPECT_EQ(
+        ctx->eval("builtins.tecnixSource { path = ./.; }", base).string_view(),
+        ctx->eval("builtins.path { path = ./.; }", base).string_view());
+    EXPECT_THROW(ctx->eval("builtins.tecnixSource { path = /no-such-world-path; }", base), Error);
+}
+
+TEST_F(TectonixGitSourceTest, dirty_manifest_and_zone_are_read_and_snapshotted)
+{
+    writeFile("areas/tools/dev/zone.nix", "{ changed = true; }");
+    {
+        auto ctx = gitContext();
+        // A dirty zone is snapshotted like any other source, not refused.
+        EXPECT_NO_THROW(getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev"));
+    }
+    writeFile(".meta/manifest.json", "{}");
+    auto ctx = gitContext();
+    EXPECT_EQ(getManifestContent(*ctx->state), "{}"); // What the checkout shows, as in every mode.
+}
+
+TEST_F(TectonixGitSourceTest, lazy_zone_devirtualization_uses_the_shared_git_dispatch)
+{
+    auto ctx = gitContext();
+    ctx->evalSettings.lazyTrees = true;
+    auto mounted = getLegacyTectonixZoneStorePath(*ctx->state, "//areas/tools/dev");
+    auto source = getTecnixRepoAccessor(*ctx->state)->getGitObject(CanonPath("areas/tools/dev"));
+    ASSERT_TRUE(source);
+    auto expected = StorePath::fromGitObject(source->oid);
+    EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
+    EXPECT_EQ(ctx->state->devirtualize(mounted), expected);
+    ctx->readOnlyMode = false;
+    EXPECT_THROW(ctx->state->devirtualize(mounted), Unsupported);
+}
+
+TEST_F(TectonixGitSourceTest, copy_mode_does_not_fall_back_to_native_import)
+{
+    auto ctx = gitContext();
+    ctx->readOnlyMode = false;
+    auto base = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    try {
+        ctx->eval("\"${./zone.nix}\"", base);
+        FAIL() << "dummy store materialized a source";
+    } catch (Unsupported & e) {
+        EXPECT_THAT(e.msg(), testing::HasSubstr("addGitSource"));
+    }
+}
+
+TEST_F(TectonixGitSourceTest, ordinary_attribute_caches_do_not_persist_git_mode_results)
+{
+    auto ctx = gitContext();
+    auto fingerprint = hashString(HashAlgorithm::SHA256, repoPath.string());
+    unsigned int loads = 0;
+    for (int i = 0; i < 2; ++i) {
+        auto cache = std::make_shared<eval_cache::EvalCache>(std::cref(fingerprint), *ctx->state, [&]() {
+            loads++;
+            auto value = ctx->state->allocValue();
+            value->mkString("result", ctx->state->mem);
+            return value;
+        });
+        EXPECT_EQ(cache->getRoot()->getString(), "result");
+    }
+    EXPECT_EQ(loads, 2);
+}
+
+TEST_F(TectonixGitSourceTest, fetchers_keep_ordinary_nix_behaviour)
+{
+    auto ctx = gitContext();
+    for (auto expr : {
+             "builtins.fetchurl \"https://example.invalid/file\"",
+             "builtins.fetchTarball \"https://example.invalid/archive\"",
+             "builtins.fetchGit \"https://example.invalid/repo\"",
+         }) {
+        try {
+            ctx->eval(expr);
+        } catch (std::exception & e) {
+            // They may fail to download or to create their cache in a sandbox,
+            // but never because of Git source imports.
+            EXPECT_THAT(std::string(e.what()), testing::Not(testing::HasSubstr("git-source-imports")));
+        }
+    }
+}
+
+TEST_F(TectonixGitSourceTest, paths_outside_roots_import_normally)
+{
+    auto outside = createTempDir();
+    AutoDelete deleteOutside(outside, true);
+    std::ofstream(outside / "file") << "outside";
+    auto ctx = gitContext();
+    auto base = ctx->state->rootPath(outside.string());
+    auto copied = ctx->eval("\"${./file}\"", base).string_view();
+    EXPECT_TRUE(copied.starts_with(ctx->store->storeDir + "/")) << copied;
+    // Filters keep their ordinary meaning outside roots: not refused as a Git
+    // source import (the dummy store may still lack the ordinary operation).
+    try {
+        ctx->eval("builtins.path { path = ./.; filter = p: t: true; }", base);
+    } catch (std::exception & e) {
+        EXPECT_THAT(std::string(e.what()), testing::Not(testing::HasSubstr("Git source imports")));
+    }
+    // Inside the root, the same literal is Git-addressed.
+    auto inside = ctx->state->rootPath((repoPath / "areas/tools/dev").string());
+    EXPECT_TRUE(ctx->eval("\"${./zone.nix}\"", inside).string_view().starts_with("/nix/git/"));
+}
 
 TEST_F(TectonixTest, manifest_returns_path_to_metadata_mapping)
 {

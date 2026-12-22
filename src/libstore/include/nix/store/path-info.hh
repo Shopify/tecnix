@@ -68,10 +68,20 @@ struct UnkeyedValidPathInfo
      */
     std::optional<StorePath> deriver;
 
-    /**
-     * \todo document this
+    /** NAR hash, absent for a Git-only source. Never contains a Git object ID. */
+    std::optional<Hash> narHash;
+
+    /** Fail explicitly at a NAR-dependent boundary rather than using a fake hash. */
+    const Hash & requireNarHash() const;
+
+    /** Validate Git-only metadata and return its raw object ID. */
+    const Hash & requireGitSourceHash() const;
+
+    /** ValidPaths.hash codec: legacy NAR hash or git:<algorithm>:<hex-oid>.
+     * Decode only after ca, narSize, references and other fields are populated.
      */
-    Hash narHash;
+    std::string databaseHash() const;
+    void setDatabaseHash(std::string_view encoded);
 
     /**
      * Other store objects this store object refers to.
@@ -132,9 +142,9 @@ struct UnkeyedValidPathInfo
 
     UnkeyedValidPathInfo(const UnkeyedValidPathInfo & other) = default;
 
-    UnkeyedValidPathInfo(const StoreDirConfig & store, Hash narHash);
+    UnkeyedValidPathInfo(const StoreDirConfig & store, std::optional<Hash> narHash);
 
-    UnkeyedValidPathInfo(std::string storeDir, Hash narHash)
+    UnkeyedValidPathInfo(std::string storeDir, std::optional<Hash> narHash)
         : storeDir(std::move(storeDir))
         , narHash(std::move(narHash))
     {
@@ -224,6 +234,12 @@ struct ValidPathInfo : virtual UnkeyedValidPathInfo
         : ValidPathInfo(StorePath{path}, std::move(info))
     {
     }
+
+    /** Git source identity without NAR metadata; does not materialize or register anything. */
+    static ValidPathInfo makeGitSource(const StoreDirConfig & store, std::string_view name, const Hash & oid);
+
+    /** Validate both the descriptor and the Git-derived store path. */
+    void validateGitSource(const StoreDirConfig & store) const;
 
     static ValidPathInfo
     makeFromCA(const StoreDirConfig & store, std::string_view name, ContentAddressWithReferences && ca, Hash narHash);

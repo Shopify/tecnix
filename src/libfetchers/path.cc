@@ -160,11 +160,11 @@ struct PathInputScheme : InputScheme
             // store, pre-create an entry in the fetcher cache.
             auto info = store.maybeQueryPathInfo(*storePath);
             if (info) {
-                accessor->fingerprint = fmt("path:%s", info->narHash.to_string(HashFormat::SRI, true));
+                accessor->fingerprint = fmt("path:%s", info->requireNarHash().to_string(HashFormat::SRI, true));
                 settings.getCache()->upsert(
                     makeSourcePathToHashCacheKey(
                         *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
-                    {{"hash", info->narHash.to_string(HashFormat::SRI, true)}});
+                    {{"hash", info->requireNarHash().to_string(HashFormat::SRI, true)}});
             }
         }
 

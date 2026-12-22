@@ -15,7 +15,7 @@ NixStringContextElem NixStringContextElem::parse(std::string_view s0, const Expe
         size_t index = s.find("!");
         if (index == std::string_view::npos) {
             return SingleDerivedPath::Opaque{
-                .path = StorePath{s},
+                .path = StorePath::fromBaseName(s),
             };
         } else {
             std::string output{s.substr(0, index)};
@@ -48,12 +48,12 @@ NixStringContextElem NixStringContextElem::parse(std::string_view s0, const Expe
     }
     case '=': {
         return NixStringContextElem::DrvDeep{
-            .drvPath = StorePath{s.substr(1)},
+            .drvPath = StorePath::fromBaseName(s.substr(1)),
         };
     }
     case '@': {
         return NixStringContextElem::Path{
-            .storePath = StorePath{s.substr(1)},
+            .storePath = StorePath::fromBaseName(s.substr(1)),
         };
     }
     default: {

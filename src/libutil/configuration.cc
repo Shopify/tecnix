@@ -421,9 +421,16 @@ std::set<ExperimentalFeature> BaseSetting<std::set<ExperimentalFeature>>::parse(
 {
     std::set<ExperimentalFeature> res;
     for (auto & s : tokenizeString<StringSet>(str)) {
-        if (auto thisXpFeature = parseExperimentalFeature(s))
+        if (auto thisXpFeature = parseExperimentalFeature(s)) {
+#ifdef __APPLE__
+            // Git source paths are Linux-only for now: on a Mac, Worldtree's
+            // shared object store deletes the objects Tecnix would upload.
+            if (*thisXpFeature == Xp::GitSourceImports)
+                throw UsageError(
+                    "experimental feature 'git-source-imports' is not supported on macOS yet: Git source paths are Linux-only for now");
+#endif
             res.insert(thisXpFeature.value());
-        else if (stabilizedFeatures.count(s))
+        } else if (stabilizedFeatures.count(s))
             debug("experimental feature '%s' is now stable", s);
         else if (s == "no-url-literals")
             warn(
@@ -553,7 +560,10 @@ template class BaseSetting<std::optional<std::string>>;
 bool ExperimentalFeatureSettings::isEnabled(const ExperimentalFeature & feature) const
 {
     auto & f = experimentalFeatures.get();
-    return std::find(f.begin(), f.end(), feature) != f.end();
+    if (std::find(f.begin(), f.end(), feature) != f.end())
+        return true;
+    // Git source paths are Git-hashed store objects.
+    return feature == Xp::GitHashing && std::find(f.begin(), f.end(), Xp::GitSourceImports) != f.end();
 }
 
 void ExperimentalFeatureSettings::require(const ExperimentalFeature & feature, std::string reason) const

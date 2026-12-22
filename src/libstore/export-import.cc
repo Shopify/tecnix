@@ -25,6 +25,7 @@ void exportPaths(Store & store, const StorePathSet & paths, Sink & sink, unsigne
     std::reverse(sorted.begin(), sorted.end());
 
     auto dumpNar = [&](const ValidPathInfo & info) {
+        info.requireNarHash();
         HashSink hashSink(HashAlgorithm::SHA256);
         TeeSink teeSink(sink, hashSink);
 
@@ -34,11 +35,11 @@ void exportPaths(Store & store, const StorePathSet & paths, Sink & sink, unsigne
            filesystem corruption from spreading to other machines.
            Don't complain if the stored hash is zero (unknown). */
         Hash hash = hashSink.currentHash().hash;
-        if (hash != info.narHash && info.narHash != Hash(info.narHash.algo))
+        if (hash != info.narHash && info.narHash != Hash(info.requireNarHash().algo))
             throw Error(
                 "hash of path '%s' has changed from '%s' to '%s'!",
                 store.printStorePath(info.path),
-                info.narHash.to_string(HashFormat::Nix32, true),
+                info.requireNarHash().to_string(HashFormat::Nix32, true),
                 hash.to_string(HashFormat::Nix32, true));
     };
 
